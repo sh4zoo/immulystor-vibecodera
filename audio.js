@@ -19,6 +19,17 @@ window.VibeSim.Audio = (function () {
     return ctx;
   }
 
+  // Unlock AudioContext on first touch/pointer gesture for iOS Safari & mobile Chrome
+  function unlockOnGesture() {
+    if (!enabled) return;
+    const c = ensureCtx();
+    if (c && c.state === 'suspended') {
+      c.resume().catch(() => {});
+    }
+  }
+  window.addEventListener('touchstart', unlockOnGesture, { passive: true, once: true });
+  window.addEventListener('pointerdown', unlockOnGesture, { passive: true, once: true });
+
   function playTone(freq, duration, type = 'sine', volume = 0.12, delay = 0, slideTo = null) {
     const c = ensureCtx();
     if (!c) return;

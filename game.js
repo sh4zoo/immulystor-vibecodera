@@ -973,11 +973,12 @@ window.VibeSim = window.VibeSim || {};
     AudioSFX.click();
     const vw = window.innerWidth;
     const vh = window.innerHeight - 54;
-    const w = Math.min(app.winWidth || 760, vw - 24);
-    const h = Math.min(app.winHeight || 540, vh - 24);
+    const mobile = isMobileViewport();
+    const w = mobile ? vw - 12 : Math.min(app.winWidth || 760, vw - 24);
+    const h = mobile ? vh - 12 : Math.min(app.winHeight || 540, vh - 24);
     const cascade = (openWindows.length % 5) * 28;
-    const x = Math.max(120, Math.min(vw - w - 16, Math.round((vw - w) / 2) + cascade - 20));
-    const y = Math.max(12, Math.min(vh - h - 14, Math.round((vh - h) / 2) + cascade - 20));
+    const x = mobile ? 6 : Math.max(120, Math.min(vw - w - 16, Math.round((vw - w) / 2) + cascade - 20));
+    const y = mobile ? 6 : Math.max(12, Math.min(vh - h - 14, Math.round((vh - h) / 2) + cascade - 20));
 
     topZ += 1;
     const winObj = { id: appId, zIndex: topZ, x, y, width: w, height: h, minimized: false, maximized: false };
@@ -1075,12 +1076,39 @@ window.VibeSim = window.VibeSim || {};
   // Smooth Window Dragging
   let dragState = null;
 
+  function isMobileViewport() {
+    return window.innerWidth <= 780;
+  }
+
+  function clampOpenWindowsToViewport() {
+    if (isMobileViewport()) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight - 54;
+    openWindows.forEach((winObj) => {
+      if (winObj.maximized) return;
+      const el = document.getElementById(`win-${winObj.id}`);
+      if (!el) return;
+      winObj.width = Math.min(winObj.width, Math.max(340, vw - 20));
+      winObj.height = Math.min(winObj.height, Math.max(280, vh - 20));
+      winObj.x = Math.max(8, Math.min(vw - winObj.width - 8, winObj.x));
+      winObj.y = Math.max(8, Math.min(vh - winObj.height - 8, winObj.y));
+      el.style.width = `${winObj.width}px`;
+      el.style.height = `${winObj.height}px`;
+      el.style.left = `${winObj.x}px`;
+      el.style.top = `${winObj.y}px`;
+    });
+  }
+
   function initWindowDragging() {
+    window.addEventListener('resize', clampOpenWindowsToViewport);
+
     document.addEventListener('pointerdown', (e) => {
       const winEl = e.target.closest('.os-window');
       if (winEl) {
         focusWindow(winEl.dataset.appId);
       }
+
+      if (isMobileViewport()) return; // Full-bleed windows on mobile shouldn't drag while scrolling
 
       const bar = e.target.closest('.win-titlebar');
       if (!bar || e.target.closest('.win-ctrl-btn')) return;
