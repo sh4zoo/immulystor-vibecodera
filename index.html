@@ -3,190 +3,151 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>СИМУЛЯТОР ВАЙБКОДЕРА: От Xiaomi за 15к до Миллиона</title>
-  <meta name="description" content="Сатирический браузерный симулятор вайбкодера: от треснутого Xiaomi за 15к ₽ и DeepSeek через троян, FanPuy, бота для ракетки и дефферов до армии ИИ-агентов и $1,000,000." />
-  <meta property="og:title" content="СИМУЛЯТОР ВАЙБКОДЕРА: От Xiaomi за 15к до Миллиона" />
-  <meta property="og:description" content="Пройди 8 сюжетных глав от бесплатного DeepSeek до вайбкодерского миллионера с ИИ-агентами, газявой и кириками!" />
+  <title>СИМУЛЯТОР ВАЙБКОДЕРА — VibeOS 11</title>
+  <meta name="description" content="Интерактивный симулятор вайбкодера в стиле рабочего стола Windows 11: начни с нуля и построй собственную цифровую империю." />
+  <meta property="og:title" content="СИМУЛЯТОР ВАЙБКОДЕРА — VibeOS 11" />
+  <meta property="og:description" content="Пройди путь от старого ПК и первых заказов до собственной цифровой компании с ИИ-агентами!" />
   <meta property="og:image" content="assets/hero_stage3.jpg" />
   <meta property="og:type" content="website" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0d14'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-size='38'%3E%E2%9A%A1%3C/text%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b1224'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-size='38'%3E%E2%9A%A1%3C/text%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="style.css" />
 </head>
-<body>
+<body class="wp-bloom">
   <canvas id="confetti-canvas"></canvas>
   <div id="toast-container"></div>
   <div id="overlay-root"></div>
 
-  <div class="app-shell" id="app-shell">
-    <!-- TOP HUD -->
-    <header class="top-hud">
-      <div class="hud-brand">
-        <div class="brand-logo">⚡</div>
-        <div class="brand-text">
-          <div class="brand-title">ВАЙБКОДЕР SIM</div>
-          <div class="brand-sub" id="hud-chapter-badge">ПРОЛОГ • 0/8</div>
-        </div>
-      </div>
+  <!-- =========================================================
+       SCREEN 1: MINIMALIST MAIN MENU
+       ========================================================= -->
+  <section class="screen screen-menu active" id="screen-menu">
+    <div class="menu-aurora"></div>
+    <div class="menu-card">
+      <div class="menu-logo">⚡</div>
+      <h1 class="menu-title">СИМУЛЯТОР ВАЙБКОДЕРА</h1>
+      <p class="menu-desc">
+        Начни с нуля за старым компьютером, открывай новые инструменты на рабочем столе и построй собственную цифровую империю.
+      </p>
 
-      <div class="hud-stats">
-        <div class="stat-pill money-pill" title="Текущий баланс">
-          <span class="stat-label">БАЛАНС</span>
-          <span class="stat-value" id="hud-money">500 ₽</span>
-          <span class="stat-sub" id="hud-income">0 $/сек</span>
-        </div>
-
-        <div class="stat-pill" title="Навык вайбкодинга и портфолио">
-          <span class="stat-label">СКИЛЛ</span>
-          <span class="stat-value cyan" id="hud-skill">0</span>
-          <span class="stat-sub" id="hud-portfolio">Кейсов: 0</span>
-        </div>
-
-        <div class="stat-pill bar-pill" title="Энергия (пополняется газявой)">
-          <div class="bar-head">
-            <span class="stat-label">🥤 ЭНЕРГИЯ</span>
-            <span class="bar-num" id="hud-energy-num">100%</span>
-          </div>
-          <div class="mini-bar"><div class="mini-bar-fill energy" id="hud-energy-bar" style="width:100%"></div></div>
-        </div>
-
-        <div class="stat-pill bar-pill" title="Уровень уверенности в себе (ЧСВ)">
-          <div class="bar-head">
-            <span class="stat-label">😎 ЧСВ</span>
-            <span class="bar-num" id="hud-ego-num">10%</span>
-          </div>
-          <div class="mini-bar"><div class="mini-bar-fill ego" id="hud-ego-bar" style="width:10%"></div></div>
-        </div>
-
-        <div class="stat-pill bar-pill" title="Стресс и паника">
-          <div class="bar-head">
-            <span class="stat-label">😱 ПАНИКА</span>
-            <span class="bar-num" id="hud-panic-num">0%</span>
-          </div>
-          <div class="mini-bar"><div class="mini-bar-fill panic" id="hud-panic-bar" style="width:0%"></div></div>
-        </div>
-      </div>
-
-      <div class="hud-actions">
-        <button class="icon-btn" id="btn-achievements" title="Достижения">
-          🏆 <span id="hud-ach-count">0/14</span>
+      <div class="menu-actions">
+        <button class="menu-btn menu-btn-primary" id="btn-menu-start">
+          ▶ НАЧАТЬ ИГРУ
         </button>
-        <button class="icon-btn" id="btn-sound" title="Звуковые эффекты">🔊</button>
-        <button class="icon-btn danger-ghost" id="btn-reset" title="Начать игру заново">🔄</button>
-      </div>
-    </header>
-
-    <!-- MAIN 3-COLUMN LAYOUT -->
-    <div class="game-grid">
-      <!-- LEFT SIDEBAR: HERO CARD & MISSION -->
-      <aside class="sidebar-left">
-        <section class="panel hero-card" id="hero-card">
-          <div class="avatar-frame stage-1" id="avatar-frame">
-            <img id="hero-avatar" src="assets/hero_stage1.jpg" alt="Вайбкодер" />
-            <div class="buff-badge hidden" id="buff-badge">🔥 КИРИКИ x2</div>
-          </div>
-
-          <div class="hero-identity">
-            <div class="hero-rank" id="hero-rank">Заплесневевший диванный тип</div>
-            <div class="hero-specs">
-              <span class="spec-tag">⚖️ 130 кг</span>
-              <span class="spec-tag">📏 167 см</span>
-            </div>
-            <div class="hero-device" id="hero-device">📱 Xiaomi за 15 000 ₽</div>
-          </div>
-        </section>
-
-        <section class="panel mission-panel">
-          <div class="panel-header">
-            <span>🎯 ЦЕЛЬ ГЛАВЫ</span>
-          </div>
-          <div class="mission-title" id="mission-title">Пролог: Ксяоми и ТикТок</div>
-          <div class="mission-desc" id="mission-desc">Посмотри ролик в TikTok и загорись вайбкодингом.</div>
-          <div class="mission-progress-wrap hidden" id="mission-progress-wrap">
-            <div class="mission-progress-labels">
-              <span id="mission-progress-left">$0</span>
-              <span id="mission-progress-right">$100</span>
-            </div>
-            <div class="progress-track">
-              <div class="progress-fill" id="mission-progress-fill" style="width:0%"></div>
-            </div>
-          </div>
-        </section>
-
-        <section class="panel snacks-panel">
-          <div class="panel-header">
-            <span>🏪 ЛАРЁК ВАЙБА</span>
-            <span class="panel-tag" id="buff-timer-label">Без баффа</span>
-          </div>
-          <div class="snack-buttons">
-            <button class="snack-btn soda" id="btn-drink-soda">
-              <span class="snack-emoji">🥤</span>
-              <span class="snack-info">
-                <strong>Хлебнуть Газявы</strong>
-                <small id="soda-cost-label">+35 энергия • -20 паника • $3</small>
-              </span>
-            </button>
-            <button class="snack-btn kiriki" id="btn-eat-kiriki">
-              <span class="snack-emoji">🥖</span>
-              <span class="snack-info">
-                <strong>Хрустнуть Кириками</strong>
-                <small id="kiriki-cost-label">Доход x2 на 15с • $2</small>
-              </span>
-            </button>
-          </div>
-        </section>
-      </aside>
-
-      <!-- CENTER: MAIN INTERACTIVE WORKSPACE -->
-      <main class="workspace-center">
-        <nav class="app-tabs" id="app-tabs">
-          <button class="tab-btn active" data-tab="story">
-            🎬 Сюжет <span class="tab-dot hidden" id="dot-story">!</span>
+        <button class="menu-btn menu-btn-continue hidden" id="btn-menu-continue">
+          ↻ ПРОДОЛЖИТЬ
+        </button>
+        <div class="menu-row">
+          <button class="menu-btn menu-btn-secondary" id="btn-menu-settings">
+            ⚙️ НАСТРОЙКИ
           </button>
-          <button class="tab-btn" data-tab="telegram" id="tab-telegram">
-            💬 Telegram <span class="tab-badge hidden" id="badge-telegram">0</span>
+          <button class="menu-btn menu-btn-ghost" id="btn-menu-exit">
+            ⏻ ВЫХОД
           </button>
-          <button class="tab-btn" data-tab="shop" id="tab-shop">
-            🛒 Магазин <span class="tab-dot hidden" id="dot-shop">!</span>
-          </button>
-          <button class="tab-btn" data-tab="agents" id="tab-agents">
-            🤖 ИИ-Агенты <span class="tab-dot hidden" id="dot-agents">!</span>
-          </button>
-        </nav>
-
-        <div class="stage-viewport" id="stage-viewport">
-          <!-- Dynamic interactive content renders here -->
         </div>
-
-        <section class="terminal-dock">
-          <div class="terminal-head">
-            <span>>_ VIBE_LOG.SH</span>
-            <span class="terminal-status" id="terminal-status">● ONLINE</span>
-          </div>
-          <div class="terminal-body" id="terminal-body"></div>
-        </section>
-      </main>
-
-      <!-- RIGHT SIDEBAR: CHAPTER ROADMAP & LIFE STATS -->
-      <aside class="sidebar-right">
-        <section class="panel roadmap-panel">
-          <div class="panel-header">
-            <span>🗺️ ПУТЬ К МИЛЛИОНУ</span>
-          </div>
-          <ul class="roadmap-list" id="roadmap-list"></ul>
-        </section>
-
-        <section class="panel lifestats-panel">
-          <div class="panel-header">
-            <span>📊 СВОДКА ЖИЗНИ</span>
-          </div>
-          <div class="lifestats-grid" id="lifestats-grid"></div>
-        </section>
-      </aside>
+      </div>
     </div>
-  </div>
+  </section>
+
+  <!-- =========================================================
+       SCREEN 2: STORY INTRO CUTSCENE (NEW GAME ONLY)
+       ========================================================= -->
+  <section class="screen screen-intro" id="screen-intro">
+    <button class="intro-skip-btn" id="btn-intro-skip">Пропустить →</button>
+
+    <div class="intro-container">
+      <div class="intro-dots" id="intro-dots"></div>
+      <div class="intro-stage" id="intro-stage"></div>
+      <div class="intro-controls">
+        <button class="menu-btn menu-btn-primary intro-next-btn" id="btn-intro-next">
+          ДАЛЕЕ →
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- =========================================================
+       SCREEN 3: WINDOWS 11 INTERACTIVE DESKTOP
+       ========================================================= -->
+  <section class="screen screen-desktop" id="screen-desktop">
+    <div class="win-wallpaper" id="win-wallpaper"></div>
+
+    <!-- Desktop Icons Grid -->
+    <div class="desktop-workspace" id="desktop-workspace">
+      <div class="desktop-icons" id="desktop-icons"></div>
+
+      <!-- Floating Active Task Hint Pill (subtle Windows 11 desktop widget, bottom-left above taskbar) -->
+      <div class="desktop-quest-widget" id="desktop-quest-widget" title="Нажми, чтобы открыть нужное приложение">
+        <div class="quest-widget-dot"></div>
+        <div class="quest-widget-body">
+          <div class="quest-widget-label" id="quest-widget-label">АКТИВНАЯ ЗАДАЧА</div>
+          <div class="quest-widget-text" id="quest-widget-text">Открой Браузер и посмотри ролик в TikTok</div>
+        </div>
+        <span class="quest-widget-arrow">→</span>
+      </div>
+
+      <!-- Draggable Windows Layer -->
+      <div class="windows-layer" id="windows-layer"></div>
+    </div>
+
+    <!-- Windows 11 Start Menu -->
+    <div class="start-menu hidden" id="start-menu">
+      <div class="start-menu-header">
+        <div class="start-user">
+          <img class="start-user-avatar" id="start-user-avatar" src="assets/hero_stage1.jpg" alt="Профиль" />
+          <div>
+            <div class="start-user-name" id="start-user-name">Начинающий энтузиаст</div>
+            <div class="start-user-meta" id="start-user-meta">Уровень 1 • Баланс: 500 ₽</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="start-section-title">Доступные приложения</div>
+      <div class="start-apps-grid" id="start-apps-grid"></div>
+
+      <div class="start-menu-footer">
+        <button class="start-footer-btn" id="btn-start-settings">⚙️ Настройки</button>
+        <button class="start-footer-btn" id="btn-start-menu-home">🏠 В главное меню</button>
+      </div>
+    </div>
+
+    <!-- Windows 11 Bottom Taskbar -->
+    <footer class="taskbar" id="taskbar">
+      <!-- Left: Compact Live System Widget -->
+      <div class="taskbar-left">
+        <button class="tb-widget" id="tb-status-widget" title="Открыть Мой компьютер">
+          <span class="tb-widget-money" id="tb-money">500 ₽</span>
+          <span class="tb-widget-sub" id="tb-sub">Ур. 1 • ⚡100%</span>
+        </button>
+      </div>
+
+      <!-- Center: Start Button + Running / Pinned Apps -->
+      <div class="taskbar-center">
+        <button class="tb-start-btn" id="btn-start-menu" title="Пуск">
+          <span class="win-logo-grid">
+            <span></span><span></span><span></span><span></span>
+          </span>
+        </button>
+        <div class="tb-apps" id="tb-apps"></div>
+      </div>
+
+      <!-- Right: System Tray + Clock & Date -->
+      <div class="taskbar-right">
+        <div class="tb-buff-pill hidden" id="tb-buff-pill">🔥 x2</div>
+        <button class="tb-tray-btn" id="btn-tb-achievements" title="Достижения">
+          🏆 <span id="tb-ach-count">0/14</span>
+        </button>
+        <button class="tb-tray-btn" id="btn-tb-sound" title="Звук">🔊</button>
+        <button class="tb-tray-btn" id="btn-tb-settings" title="Настройки">⚙️</button>
+        <div class="tb-clock" id="tb-clock" title="Системное время">
+          <div class="tb-time" id="tb-time">12:00</div>
+          <div class="tb-date" id="tb-date">14.12.2026</div>
+        </div>
+      </div>
+    </footer>
+  </section>
 
   <script src="audio.js"></script>
   <script src="data.js"></script>
