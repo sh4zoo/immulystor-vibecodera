@@ -17,7 +17,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css?v=20261215-4" />
+  <link rel="stylesheet" href="style.css?v=20261215-6" />
 </head>
 <body class="wp-bloom">
   <canvas id="confetti-canvas"></canvas>
@@ -81,6 +81,25 @@
     <!-- Desktop Icons Grid -->
     <div class="desktop-workspace" id="desktop-workspace">
       <div class="desktop-icons" id="desktop-icons"></div>
+
+      <!-- Desktop Webcam Widget (Top-Right of Desktop) -->
+      <div class="desktop-webcam webcam-box stage-1" id="desktop-webcam" data-action="open-app" data-app="my_pc" title="Веб-камера героя • Нажми, чтобы открыть «Мой компьютер»">
+        <div class="webcam-bar">
+          <span class="webcam-rec"><span class="webcam-led"></span>REC</span>
+          <span>CAM-01 • HD</span>
+        </div>
+        <div class="webcam-feed">
+          <span class="webcam-corner tl"></span>
+          <span class="webcam-corner tr"></span>
+          <span class="webcam-corner bl"></span>
+          <span class="webcam-corner br"></span>
+          <img id="desktop-webcam-img" src="assets/hero_stage1.jpg" alt="Веб-камера героя" />
+        </div>
+        <div class="webcam-footer">
+          <span id="desktop-webcam-rank">🎙️ MIC ON</span>
+          <span id="desktop-webcam-status" style="color:#00f59b">LIVE 30fps</span>
+        </div>
+      </div>
 
       <!-- Floating Active Task Hint Pill (subtle Windows 11 desktop widget, bottom-left above taskbar) -->
       <div class="desktop-quest-widget" id="desktop-quest-widget" title="Нажми, чтобы открыть нужное приложение">
@@ -157,9 +176,9 @@
     </footer>
   </section>
 
-  <script src="audio.js?v=20261215-4"></script>
-  <script src="data.js?v=20261215-4"></script>
-  <script src="chapters.js?v=20261215-4"></script>
-  <script src="game.js?v=20261215-4"></script>
+  <script src="audio.js?v=20261215-6"></script>
+  <script src="data.js?v=20261215-6"></script>
+  <script src="chapters.js?v=20261215-6"></script>
+  <script src="game.js?v=20261215-6"></script>
 </body>
 </html>

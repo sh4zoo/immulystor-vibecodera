@@ -1526,17 +1526,15 @@ window.VibeSim = window.VibeSim || {};
     saveState();
   }
 
-  // --- 1. MY PC (Preserved layout + Avatar styled as Webcam in top-right corner) ---
+  // --- 1. MY PC (Preserved profile/stats; Hero Webcam lives in top-right of Desktop) ---
   function renderMyPcApp() {
     const chDef = DATA.CHAPTERS[Math.min(state.chapter, DATA.CHAPTERS.length - 1)];
-    const avatarStage = state.millionaire ? 3 : chDef.avatarStage;
     const needXp = xpForNextLevel(state.level);
     const xpPct = Math.min(100, Math.round((state.xp / needXp) * 100));
     const energyPct = Math.round((state.energy / state.maxEnergy) * 100);
     const bugChancePct = Math.round(getBugEventChance() * 100);
     const targetApp = DATA.DESKTOP_APPS.find((a) => a.id === getActiveStoryAppId());
     const tension = getTensionLevel();
-    const camPanic = state.panic >= 70;
 
     return `
       <div class="pc-hero-grid">
@@ -1568,25 +1566,6 @@ window.VibeSim = window.VibeSim || {};
                 Открыть ${targetApp.icon} ${esc(targetApp.name)} →
               </button>
             ` : ''}
-          </div>
-        </div>
-
-        <!-- WEBCAM FEED IN TOP-RIGHT CORNER -->
-        <div class="webcam-box stage-${avatarStage} ${camPanic ? 'panic-cam' : ''}" title="Веб-камера героя (внутриигровой виджет)">
-          <div class="webcam-bar">
-            <span class="webcam-rec"><span class="webcam-led"></span>REC</span>
-            <span>CAM-01 • HD</span>
-          </div>
-          <div class="webcam-feed">
-            <span class="webcam-corner tl"></span>
-            <span class="webcam-corner tr"></span>
-            <span class="webcam-corner bl"></span>
-            <span class="webcam-corner br"></span>
-            <img src="assets/hero_stage${avatarStage}.jpg" alt="Веб-камера героя" />
-          </div>
-          <div class="webcam-footer">
-            <span>🎙️ MIC ON</span>
-            <span style="color:${camPanic ? '#ff4d6d' : '#00f59b'}">${camPanic ? 'PANIC!' : 'LIVE 30fps'}</span>
           </div>
         </div>
       </div>
@@ -2579,7 +2558,29 @@ window.VibeSim = window.VibeSim || {};
     }
   }
 
+  function updateDesktopWebcam() {
+    const box = document.getElementById('desktop-webcam');
+    const img = document.getElementById('desktop-webcam-img');
+    const st = document.getElementById('desktop-webcam-status');
+    if (!box || !img) return;
+
+    const chDef = DATA.CHAPTERS[Math.min(state.chapter, DATA.CHAPTERS.length - 1)];
+    const avatarStage = state.millionaire ? 3 : chDef.avatarStage;
+    const camPanic = state.panic >= 70;
+    const desiredSrc = `assets/hero_stage${avatarStage}.jpg`;
+
+    if (!img.getAttribute('src').endsWith(desiredSrc)) {
+      img.src = desiredSrc;
+    }
+    box.className = `desktop-webcam webcam-box stage-${avatarStage}${camPanic ? ' panic-cam' : ''}`;
+    if (st) {
+      st.textContent = camPanic ? 'PANIC!' : 'LIVE 30fps';
+      st.style.color = camPanic ? '#ff4d6d' : '#00f59b';
+    }
+  }
+
   function updateTaskbarStatus() {
+    updateDesktopWebcam();
     const inc = getIncomePerSec();
     const energyPct = Math.round((state.energy / state.maxEnergy) * 100);
     const tbMoney = document.getElementById('tb-money');
