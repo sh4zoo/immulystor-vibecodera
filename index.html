@@ -17,7 +17,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css?v=20261215-3" />
+  <link rel="stylesheet" href="style.css?v=20261215-4" />
 </head>
 <body class="wp-bloom">
   <canvas id="confetti-canvas"></canvas>
@@ -94,6 +94,9 @@
 
       <!-- Draggable Windows Layer -->
       <div class="windows-layer" id="windows-layer"></div>
+
+      <!-- Floating Random Event Banner (strictly 1 active at a time) -->
+      <div class="random-event-banner hidden" id="random-event-banner"></div>
     </div>
 
     <!-- Windows 11 Start Menu -->
@@ -139,6 +142,7 @@
 
       <!-- Right: System Tray + Clock & Date -->
       <div class="taskbar-right">
+        <div class="tb-glitch-pill hidden" id="tb-glitch-pill">⚡ Сбой</div>
         <div class="tb-buff-pill hidden" id="tb-buff-pill">🔥 x2</div>
         <button class="tb-tray-btn" id="btn-tb-achievements" title="Достижения">
           🏆 <span id="tb-ach-count">0/14</span>
@@ -153,9 +157,9 @@
     </footer>
   </section>
 
-  <script src="audio.js?v=20261215-3"></script>
-  <script src="data.js?v=20261215-3"></script>
-  <script src="chapters.js?v=20261215-3"></script>
-  <script src="game.js?v=20261215-3"></script>
+  <script src="audio.js?v=20261215-4"></script>
+  <script src="data.js?v=20261215-4"></script>
+  <script src="chapters.js?v=20261215-4"></script>
+  <script src="game.js?v=20261215-4"></script>
 </body>
 </html>

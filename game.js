@@ -1,13 +1,34 @@
 // Core VibeOS 11 Engine: Main Menu, Intro Cutscene, Draggable Windows Manager,
-// Level-based App Unlocks, 11 Real Apps, Randomized Level-Scaled Bug Events & Persistent Saves
+// Level-based App Unlocks, 11 Real Apps, Webcam Profile, Strict Chill & VibeShop Limits,
+// Dynamic Tiered Tasks + Chains + Daily Challenges, Mid-Order Twists & Deceptive/Panic Random Events
 window.VibeSim = window.VibeSim || {};
 
 (function () {
   const SAVE_KEY = 'vibecoder_sim_save_v1';
   const DATA = window.VibeSim.DATA;
+  const LIMITS = DATA.LIMIT_CONFIG;
   const AudioSFX = window.VibeSim.Audio;
   const Chapters = window.VibeSim.Chapters;
   const esc = Chapters.esc;
+
+  // ==================== DAILY TASKS GENERATOR ====================
+  function generateDailyTasks() {
+    const pool = [...DATA.DAILY_TEMPLATES];
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    return pool.slice(0, 3).map((tpl) => ({
+      ...tpl,
+      progress: 0,
+      claimed: false,
+    }));
+  }
+
+  function nextRandomEventDelay() {
+    const span = LIMITS.eventMaxIntervalSec - LIMITS.eventMinIntervalSec;
+    return LIMITS.eventMinIntervalSec + Math.random() * span;
+  }
 
   // ==================== STATE & SAVE MIGRATION ====================
   function createInitialState() {
@@ -25,6 +46,9 @@ window.VibeSim = window.VibeSim || {};
       panic: 0,
       kirikiBuffSec: 0,
       chillBuffSec: 0,
+      chillCharges: LIMITS.getChillMax(1),
+      vibeShopUses: LIMITS.getVibeShopMax(1),
+      vibeShopRegenTimer: 0,
       millionaire: false,
       victoryShown: false,
       wallpaper: 'bloom',
@@ -41,7 +65,21 @@ window.VibeSim = window.VibeSim || {};
       agents: {},
       team: {},
       enterpriseDone: {},
-      clientHistory: {}, // { '@client': { orders: n, revenue: usd } }
+      completedSpecialTasks: {},
+      chainProgress: {
+        chain_coffee: 0,
+        chain_crisis: 0,
+        chain_corp: 0,
+      },
+      dailyTasks: generateDailyTasks(),
+      dailyResetTimer: LIMITS.dailyCycleSec,
+      eventTasks: [],
+      activeRandomEvent: null,
+      recentEventIds: [],
+      consequences: {},
+      activeGlitch: null, // { id, name, remainingSec }
+      ordersFilter: 'all',
+      clientHistory: {},
       activeOrder: null,
       achievements: {},
       stats: {
@@ -53,9 +91,10 @@ window.VibeSim = window.VibeSim || {};
         momTotalRub: 0,
         ordersDone: 0,
         bugsFixed: 0,
+        eventsResolved: 0,
         totalEarnedUsd: 5,
       },
-      nextEventTimer: 36,
+      nextEventTimer: 38,
     };
   }
 
@@ -91,24 +130,41 @@ window.VibeSim = window.VibeSim || {};
         agents: { ...(parsed.agents || {}) },
         team: { ...(parsed.team || {}) },
         enterpriseDone: { ...(parsed.enterpriseDone || {}) },
+        completedSpecialTasks: { ...(parsed.completedSpecialTasks || {}) },
+        chainProgress: { ...base.chainProgress, ...(parsed.chainProgress || {}) },
+        dailyTasks: Array.isArray(parsed.dailyTasks) && parsed.dailyTasks.length > 0 ? parsed.dailyTasks : base.dailyTasks,
+        eventTasks: Array.isArray(parsed.eventTasks) ? parsed.eventTasks : [],
+        recentEventIds: Array.isArray(parsed.recentEventIds) ? parsed.recentEventIds.slice(-6) : [],
+        consequences: { ...(parsed.consequences || {}) },
         clientHistory: { ...(parsed.clientHistory || {}) },
         achievements: { ...(parsed.achievements || {}) },
         stats: { ...base.stats, ...(parsed.stats || {}) },
       };
 
-      // Seamless migration for saves from pre-OS versions
       if (merged.chapter > 0 || merged.stats.ordersDone > 0) {
         merged.introSeen = true;
       }
       if (!parsed.level) {
         merged.level = Math.max(1, merged.chapter + 1);
       }
-      // Migrate active order without new bugEvent schema cleanly
+
+      // Migrate new bounded limits safely
+      const maxChill = LIMITS.getChillMax(merged.level);
+      const maxVibe = LIMITS.getVibeShopMax(merged.level);
+      if (typeof parsed.chillCharges !== 'number') merged.chillCharges = maxChill;
+      else merged.chillCharges = Math.max(0, Math.min(maxChill, parsed.chillCharges));
+
+      if (typeof parsed.vibeShopUses !== 'number') merged.vibeShopUses = maxVibe;
+      else merged.vibeShopUses = Math.max(0, Math.min(maxVibe, parsed.vibeShopUses));
+
+      if (typeof parsed.dailyResetTimer !== 'number') merged.dailyResetTimer = LIMITS.dailyCycleSec;
+      if (typeof parsed.vibeShopRegenTimer !== 'number') merged.vibeShopRegenTimer = 0;
+
       if (merged.activeOrder && !merged.activeOrder.bugEvent) {
         merged.activeOrder.bugEvent = createOrderBugEvent(merged.activeOrder.steps || 5, merged);
         merged.activeOrder.clicksMade = merged.activeOrder.clicksMade || 0;
       }
-      // Retroactively ensure unlockedApps match migrated progress
+
       DATA.DESKTOP_APPS.forEach((app) => {
         if (app.starter || (app.unlockCondition && app.unlockCondition(merged))) {
           merged.unlockedApps[app.id] = true;
@@ -130,25 +186,37 @@ window.VibeSim = window.VibeSim || {};
   }
 
   let state = loadState();
-  let currentScreen = 'menu'; // 'menu' | 'intro' | 'desktop'
+  let currentScreen = 'menu';
   let introIndex = 0;
   let lastClickPos = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
 
   // Window manager runtime state
-  let openWindows = []; // [{ id, zIndex, x, y, width, height, minimized, maximized }]
+  let openWindows = [];
   let topZ = 30;
   let focusedAppId = null;
-  let newlyUnlockedMap = {}; // { appId: true } for pop-in glow
-  let selectedFilePreview = null; // for "Мои файлы" viewer
+  let newlyUnlockedMap = {};
+  let selectedFilePreview = null;
 
-  // ==================== LEVEL & XP SYSTEM ====================
+  // ==================== LEVEL, XP & CHARGE REFILLS ====================
   function xpForNextLevel(lvl) {
-    return Math.round(60 * Math.pow(1.38, Math.max(0, lvl - 1)));
+    return Math.round(90 * Math.pow(1.42, Math.max(0, lvl - 1)));
+  }
+
+  function addChillCharges(delta) {
+    const max = LIMITS.getChillMax(state.level);
+    state.chillCharges = Math.max(0, Math.min(max, (state.chillCharges || 0) + delta));
+  }
+
+  function addVibeShopUses(delta) {
+    const max = LIMITS.getVibeShopMax(state.level);
+    state.vibeShopUses = Math.max(0, Math.min(max, (state.vibeShopUses || 0) + delta));
+    if (state.vibeShopUses >= max) state.vibeShopRegenTimer = 0;
   }
 
   function addXp(amount) {
     if (!amount || amount <= 0) return;
-    state.xp += amount;
+    const mult = state.activeGlitch && state.activeGlitch.id === 'ai_overload' ? 1.5 : 1;
+    state.xp += Math.round(amount * mult);
     let leveledUp = false;
     while (state.xp >= xpForNextLevel(state.level)) {
       state.xp -= xpForNextLevel(state.level);
@@ -156,12 +224,34 @@ window.VibeSim = window.VibeSim || {};
       leveledUp = true;
     }
     if (leveledUp) {
+      // Refill Chill Mode charges and replenish Vibe Shop attempts on level up
+      state.chillCharges = LIMITS.getChillMax(state.level);
+      addVibeShopUses(2);
       AudioSFX.levelUp();
-      toast(`⭐ Новый уровень! Теперь ты Уровень ${state.level}`, 'ok');
+      toast(
+        `⭐ Новый Уровень ${state.level}! Чилл-режим пополнен (${state.chillCharges}/${LIMITS.getChillMax(state.level)}), Ларёк +2!`,
+        'ok'
+      );
       spawnFloatPop(`LEVEL UP! Ур. ${state.level}`, '#38bdf8');
       checkAppUnlocks(false);
     }
     saveState();
+  }
+
+  function advanceDailyProgress(metric, amount = 1) {
+    let anyReady = false;
+    state.dailyTasks.forEach((d) => {
+      if (d.claimed || d.metric !== metric) return;
+      const before = d.progress;
+      d.progress = Math.min(d.target, d.progress + amount);
+      if (before < d.target && d.progress >= d.target) {
+        anyReady = true;
+      }
+    });
+    if (anyReady) {
+      AudioSFX.notify();
+      toast('📅 Ежедневное задание выполнено! Забери награду в «Заказах».', 'ok');
+    }
   }
 
   // ==================== APP UNLOCK LOGIC ====================
@@ -221,7 +311,6 @@ window.VibeSim = window.VibeSim || {};
       };
     }
 
-    // Random interior step: never on 1st click, never after completion
     const triggerStep = minStep + Math.floor(Math.random() * (maxStep - minStep + 1));
     const variant = DATA.BUG_VARIANTS[Math.floor(Math.random() * DATA.BUG_VARIANTS.length)];
 
@@ -235,6 +324,31 @@ window.VibeSim = window.VibeSim || {};
       bugHint: variant.hint,
       chanceAtStart: chance,
     };
+  }
+
+  function maybeTriggerOrderTwist(ao) {
+    if (ao.twist || state.level < 3 || ao.clicksMade < 2) return;
+    if (ao.progress >= ao.steps - 1) return;
+    // Higher tension increases twist chance slightly (22%..38%)
+    const chance = 0.22 + (state.panic / 100) * 0.16;
+    if (Math.random() > chance) return;
+
+    const tw = DATA.ORDER_TWISTS[Math.floor(Math.random() * DATA.ORDER_TWISTS.length)];
+    ao.twist = { ...tw };
+    if (tw.stepDelta) {
+      ao.steps = Math.max(ao.progress + 1, ao.steps + tw.stepDelta);
+    }
+    if (tw.payMult && tw.payMult !== 1) {
+      ao.pay = Math.round(ao.pay * tw.payMult);
+    }
+    if (tw.xpBonus) {
+      ao.xp = (ao.xp || 50) + tw.xpBonus;
+    }
+    if (tw.panicDelta) {
+      state.panic = Math.max(0, Math.min(100, state.panic + tw.panicDelta));
+    }
+    AudioSFX.notify();
+    toast(`🎲 Событие в заказе: ${tw.title}`, tw.type === 'positive' ? 'ok' : 'warn');
   }
 
   // ==================== FORMATTING & ECONOMY MATH ====================
@@ -255,12 +369,12 @@ window.VibeSim = window.VibeSim || {};
 
   function getAgentCost(agentDef) {
     const count = state.agents[agentDef.id] || 0;
-    return Math.round(agentDef.baseCost * Math.pow(1.32, count));
+    return Math.round(agentDef.baseCost * Math.pow(1.36, count));
   }
 
   function getTeamCost(teamDef) {
     const count = state.team[teamDef.id] || 0;
-    return Math.round(teamDef.baseCost * Math.pow(1.42, count));
+    return Math.round(teamDef.baseCost * Math.pow(1.46, count));
   }
 
   function getTotalAgents() {
@@ -301,6 +415,7 @@ window.VibeSim = window.VibeSim || {};
     if (state.upgrades.mom_mansion) mult *= 1.5;
     if (state.kirikiBuffSec > 0) mult *= 2;
     if (state.chillBuffSec > 0) mult *= 3;
+    if (state.activeGlitch && state.activeGlitch.id === 'proxy_lag') mult *= 0.75;
     return base * mult;
   }
 
@@ -319,6 +434,245 @@ window.VibeSim = window.VibeSim || {};
     checkMilestones();
   }
 
+  function getTensionLevel() {
+    if (state.panic >= 70) return { key: 'high', label: '🔴 Высокая напряжённость' };
+    if (state.panic >= 35) return { key: 'medium', label: '🟡 Средняя напряжённость' };
+    return { key: 'low', label: '🟢 Низкая напряжённость' };
+  }
+
+  function isCh6ReadyForCh7() {
+    return state.usd >= 100 && state.level >= 6 && state.stats.ordersDone >= 4;
+  }
+
+  // ==================== RANDOM EVENTS ENGINE (PLASHKA "СЛУЧАЙНОЕ СОБЫТИЕ") ====================
+  function pickNextRandomEvent() {
+    const eligible = DATA.RANDOM_EVENTS.filter((ev) => {
+      if (ev.minLevel && state.level < ev.minLevel) return false;
+      if (ev.reqConsequence && !state.consequences[ev.reqConsequence]) return false;
+      if (state.recentEventIds.includes(ev.id)) return false;
+      return true;
+    });
+
+    if (eligible.length === 0) {
+      // Fallback if recentEventIds filtered everything on Level 1
+      const fallback = DATA.RANDOM_EVENTS.filter(
+        (ev) => (!ev.minLevel || state.level >= ev.minLevel) && (!ev.reqConsequence || state.consequences[ev.reqConsequence])
+      );
+      if (fallback.length === 0) return null;
+      return fallback[Math.floor(Math.random() * fallback.length)];
+    }
+
+    // Prioritize consequence follow-ups if ready
+    const consequencePool = eligible.filter((ev) => ev.reqConsequence);
+    if (consequencePool.length > 0 && Math.random() < 0.45) {
+      return consequencePool[Math.floor(Math.random() * consequencePool.length)];
+    }
+
+    // Slightly favor matching tension tier
+    const tKey = getTensionLevel().key;
+    const sameTension = eligible.filter((ev) => ev.tension === tKey);
+    if (sameTension.length > 0 && Math.random() < 0.45) {
+      return sameTension[Math.floor(Math.random() * sameTension.length)];
+    }
+
+    return eligible[Math.floor(Math.random() * eligible.length)];
+  }
+
+  function triggerRandomEvent() {
+    if (currentScreen !== 'desktop') return;
+    if (state.activeRandomEvent) return; // Strictly 1 event at a time!
+    const overlay = document.getElementById('overlay-root');
+    if (overlay && overlay.innerHTML.trim() !== '') return; // Don't stack over critical modals
+
+    const ev = pickNextRandomEvent();
+    if (!ev) return;
+
+    state.activeRandomEvent = {
+      id: ev.id,
+      remainingSec: ev.timedSec || 0,
+    };
+    state.recentEventIds.push(ev.id);
+    if (state.recentEventIds.length > 5) state.recentEventIds.shift();
+
+    if (ev.tension === 'high') {
+      AudioSFX.error();
+      shakeScreen();
+    } else {
+      AudioSFX.notify();
+    }
+
+    renderRandomEventBanner();
+    saveState();
+  }
+
+  function renderRandomEventBanner() {
+    const el = document.getElementById('random-event-banner');
+    if (!el) return;
+    if (!state.activeRandomEvent || currentScreen !== 'desktop') {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+      return;
+    }
+
+    const ev = DATA.RANDOM_EVENTS.find((e) => e.id === state.activeRandomEvent.id);
+    if (!ev) {
+      state.activeRandomEvent = null;
+      el.classList.add('hidden');
+      return;
+    }
+
+    const tensionLabels = {
+      low: '🟢 Низкая',
+      medium: '🟡 Средняя',
+      high: '🔴 Высокая',
+    };
+    const rem = Math.ceil(state.activeRandomEvent.remainingSec || 0);
+
+    el.className = `random-event-banner tension-${ev.tension || 'low'}`;
+    el.innerHTML = `
+      <div class="reb-head">
+        <span class="reb-kicker">⚡ СЛУЧАЙНОЕ СОБЫТИЕ</span>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <span class="reb-tension">${tensionLabels[ev.tension] || '🟢 Низкая'}</span>
+          ${ev.timedSec ? `<span class="reb-timer" id="reb-timer-val">⏱️ ${rem}с</span>` : ''}
+        </div>
+      </div>
+      <div class="reb-title">${esc(ev.title)}</div>
+      <div class="reb-text">${esc(ev.text)}</div>
+      <div class="reb-choices">
+        ${ev.options
+          .map((opt, idx) => {
+            const cantAfford = opt.costUsd && state.usd < opt.costUsd;
+            return `
+              <button class="choice-btn" data-action="resolve-random-event" data-idx="${idx}" ${cantAfford ? 'disabled' : ''}>
+                👉 ${esc(opt.label)}
+              </button>
+            `;
+          })
+          .join('')}
+      </div>
+    `;
+  }
+
+  function computeScaledMoney(baseScale) {
+    const incomeFactor = Math.max(1, Math.min(18, Math.round(getIncomePerSec() / 220) + Math.floor(state.level / 3)));
+    return Math.round(baseScale * incomeFactor);
+  }
+
+  function applyEventEffect(eff, fallbackMsg = '') {
+    if (!eff) return;
+
+    if (eff.gamble) {
+      const g = eff.gamble;
+      if (Math.random() < g.winChance) {
+        const winAmt = computeScaledMoney(g.winMoneyScale || 20);
+        addMoneyUsd(winAmt);
+        AudioSFX.cash();
+        toast(`${g.winMsg} (+${fmtDisplayMoney(winAmt)})`, 'ok');
+      } else {
+        if (g.loseMoneyScale) {
+          const loss = Math.min(state.usd, computeScaledMoney(g.loseMoneyScale));
+          state.usd = Math.max(0, state.usd - loss);
+        }
+        if (g.losePanic) state.panic = Math.min(100, state.panic + g.losePanic);
+        if (g.loseXp) addXp(g.loseXp);
+        AudioSFX.error();
+        shakeScreen();
+        toast(g.loseMsg, 'warn');
+      }
+      return;
+    }
+
+    if (eff.moneyScale) {
+      const delta = computeScaledMoney(Math.abs(eff.moneyScale));
+      if (eff.moneyScale > 0) {
+        addMoneyUsd(delta);
+        AudioSFX.cash();
+      } else {
+        const loss = Math.min(state.usd, delta);
+        state.usd = Math.max(0, state.usd - loss);
+        AudioSFX.error();
+        spawnFloatPop(`-${fmtDisplayMoney(loss)}`, '#ff3b5c');
+      }
+    }
+    if (eff.energy) state.energy = Math.max(0, Math.min(state.maxEnergy, state.energy + eff.energy));
+    if (eff.panic) state.panic = Math.max(0, Math.min(100, state.panic + eff.panic));
+    if (eff.ego) state.ego = Math.max(0, Math.min(100, state.ego + eff.ego));
+    if (eff.skill) {
+      state.skill += eff.skill;
+      advanceDailyProgress('skill', eff.skill);
+    }
+    if (eff.xp) addXp(eff.xp);
+    if (eff.chillCharge) addChillCharges(eff.chillCharge);
+    if (eff.vibeShopCharge) addVibeShopUses(eff.vibeShopCharge);
+
+    if (eff.setConsequence) state.consequences[eff.setConsequence] = true;
+    if (eff.clearConsequence) delete state.consequences[eff.clearConsequence];
+
+    if (eff.glitch) {
+      const glitchNames = {
+        ai_overload: '⚡ Перегрузка ИИ (+50% XP)',
+        vibe_flow: '🌀 Вдохновение (0 энергии)',
+        proxy_lag: '📉 Лаг прокси (-25% доход)',
+      };
+      state.activeGlitch = {
+        id: eff.glitch,
+        name: glitchNames[eff.glitch] || '⚡ Сбой',
+        remainingSec: 16,
+      };
+    }
+
+    if (eff.spawnEventTask) {
+      const tpl = DATA.EVENT_TASK_TEMPLATES[eff.spawnEventTask];
+      if (tpl && !state.eventTasks.some((t) => t.id === tpl.id)) {
+        state.eventTasks.unshift({ ...tpl, uid: tpl.id + '_' + Date.now() });
+        if (state.eventTasks.length > 2) state.eventTasks.pop();
+      }
+    }
+
+    if (fallbackMsg) {
+      toast(fallbackMsg, eff.moneyScale < 0 ? 'warn' : 'ok');
+    }
+  }
+
+  function resolveActiveRandomEvent(choiceIdx) {
+    if (!state.activeRandomEvent) return;
+    const ev = DATA.RANDOM_EVENTS.find((e) => e.id === state.activeRandomEvent.id);
+    if (!ev) {
+      state.activeRandomEvent = null;
+      renderRandomEventBanner();
+      return;
+    }
+
+    const opt = ev.options[choiceIdx];
+    if (!opt) return;
+    if (opt.costUsd && state.usd < opt.costUsd) return;
+    if (opt.costUsd) state.usd -= opt.costUsd;
+
+    state.activeRandomEvent = null;
+    state.nextEventTimer = nextRandomEventDelay();
+    state.stats.eventsResolved = (state.stats.eventsResolved || 0) + 1;
+
+    applyEventEffect(opt.effect, opt.msg);
+    advanceDailyProgress('events', 1);
+    renderRandomEventBanner();
+    refreshAllOpenWindows();
+  }
+
+  function timeoutActiveRandomEvent() {
+    if (!state.activeRandomEvent) return;
+    const ev = DATA.RANDOM_EVENTS.find((e) => e.id === state.activeRandomEvent.id);
+    state.activeRandomEvent = null;
+    state.nextEventTimer = nextRandomEventDelay();
+    if (ev && ev.timeoutEffect) {
+      AudioSFX.error();
+      shakeScreen();
+      applyEventEffect(ev.timeoutEffect, ev.timeoutEffect.msg);
+    }
+    renderRandomEventBanner();
+    refreshAllOpenWindows();
+  }
+
   // ==================== VISUAL EFFECTS & NOTIFICATIONS ====================
   function toast(text, type = 'ok') {
     const container = document.getElementById('toast-container');
@@ -332,7 +686,7 @@ window.VibeSim = window.VibeSim || {};
       div.style.transform = 'translateX(24px)';
       div.style.transition = 'all 0.25s';
       setTimeout(() => div.remove(), 260);
-    }, 3800);
+    }, 3900);
   }
 
   function spawnFloatPop(text, color = '#00f59b', x = null, y = null) {
@@ -362,6 +716,8 @@ window.VibeSim = window.VibeSim || {};
     const def = DATA.ACHIEVEMENTS.find((a) => a.id === id);
     if (!def) return;
     state.achievements[id] = true;
+    // Reward +1 Vibe Shop attempt on achievement unlock (capped)
+    addVibeShopUses(1);
     AudioSFX.levelUp();
     toast(`🏆 Достижение: ${def.icon} ${def.name}`, 'ach');
     updateTaskbarStatus();
@@ -427,7 +783,7 @@ window.VibeSim = window.VibeSim || {};
     }
   }
 
-  // ==================== SCREEN TRANSITIONS (MENU / INTRO / DESKTOP) ====================
+  // ==================== SCREEN TRANSITIONS ====================
   function applyWallpaper() {
     document.body.classList.remove('wp-bloom', 'wp-aurora', 'wp-dusk');
     document.body.classList.add(`wp-${state.wallpaper || 'bloom'}`);
@@ -441,6 +797,7 @@ window.VibeSim = window.VibeSim || {};
 
     if (target === 'menu') {
       closeStartMenu();
+      renderRandomEventBanner();
       updateMainMenu();
     } else if (target === 'intro') {
       introIndex = 0;
@@ -452,6 +809,7 @@ window.VibeSim = window.VibeSim || {};
       renderTaskbarApps();
       updateTaskbarStatus();
       updateQuestWidget();
+      renderRandomEventBanner();
     }
   }
 
@@ -506,7 +864,6 @@ window.VibeSim = window.VibeSim || {};
     if (wl) wl.innerHTML = '';
     state = createInitialState();
     applyWallpaper();
-    saveState();
     clearOverlay();
     switchScreen('intro');
   }
@@ -579,7 +936,7 @@ window.VibeSim = window.VibeSim || {};
           <div class="settings-row">
             <div>
               <div style="font-weight:700; font-size:14px;">🐛 Шанс случайного бага в заказах</div>
-              <div style="font-size:12px; color:#9aa8c7;">Снижается с каждым уровнем (отключается на Ур. ${DATA.BUG_EVENT_CONFIG.disableLevel}+ или с QA-Agent)</div>
+              <div style="font-size:12px; color:#9aa8c7;">Снижается с уровнем (0% на Ур. ${DATA.BUG_EVENT_CONFIG.disableLevel}+ или с QA-Agent)</div>
             </div>
             <span class="scene-badge">${bugPct}% (Ур. ${state.level})</span>
           </div>
@@ -602,7 +959,7 @@ window.VibeSim = window.VibeSim || {};
     try {
       window.close();
     } catch {
-      // Browsers block window.close() for user-opened tabs
+      // ignore
     }
     const root = document.getElementById('overlay-root');
     root.innerHTML = `
@@ -733,34 +1090,6 @@ window.VibeSim = window.VibeSim || {};
     `;
   }
 
-  function showRandomEventModal(ev) {
-    if (currentScreen !== 'desktop') return;
-    const root = document.getElementById('overlay-root');
-    if (!root || root.innerHTML.trim() !== '') return;
-    AudioSFX.notify();
-
-    root.innerHTML = `
-      <div class="overlay-backdrop">
-        <div class="modal-card">
-          <div style="font-size:11px; color:#fbbf24; font-weight:800; letter-spacing:1px;">⚡ СЛУЧАЙНОЕ СОБЫТИЕ</div>
-          <h2 style="margin-top:6px;">${esc(ev.title)}</h2>
-          <p style="margin:10px 0 16px; color:#cbd5e1; font-size:14px; line-height:1.5;">${esc(ev.text)}</p>
-          <div class="choice-list">
-            ${ev.options
-              .map(
-                (opt, idx) => `
-              <button class="choice-btn" data-action="resolve-event" data-ev="${ev.id}" data-idx="${idx}" ${opt.cost > state.usd ? 'disabled' : ''}>
-                👉 ${esc(opt.label)}
-              </button>
-            `
-              )
-              .join('')}
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
   function showAchievementsModal() {
     AudioSFX.click();
     closeStartMenu();
@@ -816,7 +1145,7 @@ window.VibeSim = window.VibeSim || {};
             <div class="lifestat-box"><span>👥 Команда</span><strong>${getTotalTeam()}</strong></div>
             <div class="lifestat-box"><span>🥤 Выпито газявы</span><strong>${state.stats.sodas}</strong></div>
             <div class="lifestat-box"><span>🥖 Съедено кириков</span><strong>${state.stats.kirikis}</strong></div>
-            <div class="lifestat-box"><span>🔨 Словлено банов</span><strong>${state.stats.bans}</strong></div>
+            <div class="lifestat-box"><span>⚡ Событий пройдено</span><strong>${state.stats.eventsResolved || 0}</strong></div>
             <div class="lifestat-box"><span>👩 Взято у мамки</span><strong>${state.stats.momTotalRub.toLocaleString('ru-RU')} ₽</strong></div>
             <div class="lifestat-box"><span>🏡 Особняк мамке</span><strong>${state.upgrades.mom_mansion ? 'КУПЛЕН! ✅' : 'В магазине'}</strong></div>
           </div>
@@ -837,7 +1166,7 @@ window.VibeSim = window.VibeSim || {};
   // ==================== WINDOWS 11 DESKTOP & WINDOW MANAGER ====================
   function getActiveStoryAppId() {
     const chDef = DATA.CHAPTERS[Math.min(state.chapter, DATA.CHAPTERS.length - 1)];
-    if (state.chapter === 6 && state.usd >= 100) return 'browser';
+    if (state.chapter === 6 && isCh6ReadyForCh7()) return 'browser';
     return chDef.appId || 'browser';
   }
 
@@ -846,14 +1175,17 @@ window.VibeSim = window.VibeSim || {};
     if (!container) return;
     const activeAppId = getActiveStoryAppId();
     const unlocked = getUnlockedAppsList();
+    const hasDailyReady = state.dailyTasks.some((d) => !d.claimed && d.progress >= d.target);
+    const hasEventTask = state.eventTasks.length > 0;
 
     container.innerHTML = unlocked
       .map((app) => {
         const isNew = !!newlyUnlockedMap[app.id];
         const isStoryTarget = app.id === activeAppId && !state.millionaire;
+        const ordersPing = app.id === 'orders' && (hasDailyReady || hasEventTask);
         const badgeHtml = isNew
           ? `<span class="desktop-icon-badge new-tag">NEW</span>`
-          : isStoryTarget
+          : isStoryTarget || ordersPing
           ? `<span class="desktop-icon-badge">!</span>`
           : '';
         return `
@@ -898,7 +1230,6 @@ window.VibeSim = window.VibeSim || {};
     const container = document.getElementById('tb-apps');
     if (!container) return;
 
-    // Show open apps + core pinned starter apps that are unlocked
     const pinnedIds = ['my_pc', 'browser', 'orders'];
     const showIds = [...pinnedIds];
     openWindows.forEach((w) => {
@@ -942,6 +1273,10 @@ window.VibeSim = window.VibeSim || {};
     const btn = document.getElementById('btn-start-menu');
     if (sm) sm.classList.add('hidden');
     if (btn) btn.classList.remove('open');
+  }
+
+  function isMobileViewport() {
+    return window.innerWidth <= 780;
   }
 
   function openApp(appId) {
@@ -1073,12 +1408,7 @@ window.VibeSim = window.VibeSim || {};
     renderTaskbarApps();
   }
 
-  // Smooth Window Dragging
   let dragState = null;
-
-  function isMobileViewport() {
-    return window.innerWidth <= 780;
-  }
 
   function clampOpenWindowsToViewport() {
     if (isMobileViewport()) return;
@@ -1104,11 +1434,8 @@ window.VibeSim = window.VibeSim || {};
 
     document.addEventListener('pointerdown', (e) => {
       const winEl = e.target.closest('.os-window');
-      if (winEl) {
-        focusWindow(winEl.dataset.appId);
-      }
-
-      if (isMobileViewport()) return; // Full-bleed windows on mobile shouldn't drag while scrolling
+      if (winEl) focusWindow(winEl.dataset.appId);
+      if (isMobileViewport()) return;
 
       const bar = e.target.closest('.win-titlebar');
       if (!bar || e.target.closest('.win-ctrl-btn')) return;
@@ -1153,7 +1480,7 @@ window.VibeSim = window.VibeSim || {};
     });
   }
 
-  // ==================== APP CONTENT RENDERERS (ALL 11 REAL APPS) ====================
+  // ==================== APP CONTENT RENDERERS ====================
   const api = {
     get state() {
       return state;
@@ -1166,30 +1493,18 @@ window.VibeSim = window.VibeSim || {};
 
   function renderAppBody(appId) {
     switch (appId) {
-      case 'my_pc':
-        return renderMyPcApp();
-      case 'browser':
-        return renderBrowserApp();
-      case 'files':
-        return renderFilesApp();
-      case 'orders':
-        return renderOrdersApp();
-      case 'ai_assistant':
-        return renderAiAssistantApp();
-      case 'telegram':
-        return renderTelegramApp();
-      case 'shop':
-        return renderShopApp();
-      case 'vibe_shop':
-        return renderVibeShopApp();
-      case 'finance':
-        return renderFinanceApp();
-      case 'crm':
-        return renderCrmApp();
-      case 'ai_agents':
-        return renderAiAgentsApp();
-      default:
-        return '';
+      case 'my_pc': return renderMyPcApp();
+      case 'browser': return renderBrowserApp();
+      case 'files': return renderFilesApp();
+      case 'orders': return renderOrdersApp();
+      case 'ai_assistant': return renderAiAssistantApp();
+      case 'telegram': return renderTelegramApp();
+      case 'shop': return renderShopApp();
+      case 'vibe_shop': return renderVibeShopApp();
+      case 'finance': return renderFinanceApp();
+      case 'crm': return renderCrmApp();
+      case 'ai_agents': return renderAiAgentsApp();
+      default: return '';
     }
   }
 
@@ -1211,7 +1526,7 @@ window.VibeSim = window.VibeSim || {};
     saveState();
   }
 
-  // --- 1. MY PC ---
+  // --- 1. MY PC (Preserved layout + Avatar styled as Webcam in top-right corner) ---
   function renderMyPcApp() {
     const chDef = DATA.CHAPTERS[Math.min(state.chapter, DATA.CHAPTERS.length - 1)];
     const avatarStage = state.millionaire ? 3 : chDef.avatarStage;
@@ -1220,12 +1535,11 @@ window.VibeSim = window.VibeSim || {};
     const energyPct = Math.round((state.energy / state.maxEnergy) * 100);
     const bugChancePct = Math.round(getBugEventChance() * 100);
     const targetApp = DATA.DESKTOP_APPS.find((a) => a.id === getActiveStoryAppId());
+    const tension = getTensionLevel();
+    const camPanic = state.panic >= 70;
 
     return `
       <div class="pc-hero-grid">
-        <div class="avatar-frame stage-${avatarStage}">
-          <img src="assets/hero_stage${avatarStage}.jpg" alt="Профиль" />
-        </div>
         <div>
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
             <h2 style="font-size:20px; font-weight:900;">${state.millionaire ? '👑 ВАЙБКОДЕРСКИЙ МИЛЛИОНЕР' : esc(chDef.rank)}</h2>
@@ -1256,6 +1570,25 @@ window.VibeSim = window.VibeSim || {};
             ` : ''}
           </div>
         </div>
+
+        <!-- WEBCAM FEED IN TOP-RIGHT CORNER -->
+        <div class="webcam-box stage-${avatarStage} ${camPanic ? 'panic-cam' : ''}" title="Веб-камера героя (внутриигровой виджет)">
+          <div class="webcam-bar">
+            <span class="webcam-rec"><span class="webcam-led"></span>REC</span>
+            <span>CAM-01 • HD</span>
+          </div>
+          <div class="webcam-feed">
+            <span class="webcam-corner tl"></span>
+            <span class="webcam-corner tr"></span>
+            <span class="webcam-corner bl"></span>
+            <span class="webcam-corner br"></span>
+            <img src="assets/hero_stage${avatarStage}.jpg" alt="Веб-камера героя" />
+          </div>
+          <div class="webcam-footer">
+            <span>🎙️ MIC ON</span>
+            <span style="color:${camPanic ? '#ff4d6d' : '#00f59b'}">${camPanic ? 'PANIC!' : 'LIVE 30fps'}</span>
+          </div>
+        </div>
       </div>
 
       <div class="bars-grid">
@@ -1268,7 +1601,7 @@ window.VibeSim = window.VibeSim || {};
           <div class="mini-bar"><div class="mini-bar-fill ego" style="width:${Math.min(100, state.ego)}%"></div></div>
         </div>
         <div class="stat-card-mini">
-          <div class="bar-head"><span>😱 Стресс</span><span>${Math.round(state.panic)}%</span></div>
+          <div class="bar-head"><span>😱 Стресс (${tension.label.split(' ')[0]})</span><span>${Math.round(state.panic)}%</span></div>
           <div class="mini-bar"><div class="mini-bar-fill panic" style="width:${Math.min(100, state.panic)}%"></div></div>
         </div>
       </div>
@@ -1291,18 +1624,17 @@ window.VibeSim = window.VibeSim || {};
     if (state.chapter === 4) return Chapters.renderChapter4(api);
     if (state.chapter === 7) return Chapters.renderChapter7(api);
 
-    // Chapter 6 reached $100 -> Jump right into Chapter 7!
-    if (state.chapter === 6 && state.usd >= 100) {
+    if (state.chapter === 6 && isCh6ReadyForCh7()) {
       return `
         <div class="scene-header">
           <div>
-            <div class="scene-title">🌐 Браузер — Цель $100 достигнута!</div>
-            <div class="scene-subtitle">У тебя на балансе ${fmtUsd(state.usd)} чистыми — пора переходить к прокси и жирной подписке!</div>
+            <div class="scene-title">🌐 Браузер — Все цели Главы 6 выполнены!</div>
+            <div class="scene-subtitle">Баланс ${fmtUsd(state.usd)}, Уровень ${state.level}, Портфолио: ${state.stats.ordersDone} заказов</div>
           </div>
           <span class="scene-badge" style="color:#00f59b">ГОТОВО</span>
         </div>
         <div class="story-box gold">
-          Ты накопил первые чистые <strong>$100</strong>! Можно купить прокси, оформить зарубежную карту и взять подписку <strong>пожирнее (но не жирнее тебя)</strong>!
+          Ты накопил первые чистые <strong>$100</strong>, прокачал Уровень 6+ и собрал портфолио! Пора покупать прокси, зарубежную карту и подписку <strong>пожирнее (но не жирнее тебя)</strong>!
         </div>
         <button class="btn btn-gold btn-block btn-lg" data-action="goto-ch7">
           🌐 Перейти к покупке Прокси, Карты и Подписки ULTRA MAX →
@@ -1310,7 +1642,6 @@ window.VibeSim = window.VibeSim || {};
       `;
     }
 
-    // Standard browser home page when another app hosts the active chapter
     const chDef = DATA.CHAPTERS[Math.min(state.chapter, DATA.CHAPTERS.length - 1)];
     const targetApp = DATA.DESKTOP_APPS.find((a) => a.id === chDef.appId);
     const unlocked = getUnlockedAppsList();
@@ -1367,7 +1698,7 @@ window.VibeSim = window.VibeSim || {};
         icon: '📝',
         name: 'plan_uspeha.txt',
         meta: '2 КБ • Заметки',
-        content: `ПЛАН НА БЛИЖАЙШЕЕ ВРЕМЯ:\n1. Разобраться с нейросетями.\n2. Набить руку на первых заказах.\n3. Не скачивать кряки с подозрительных сайтов!\n4. Накопить капитал и автоматизировать работу через ИИ-агентов.\n\nТекущий уровень: ${state.level} | Портфолио: ${state.portfolio} кейсов.`,
+        content: `ПЛАН РАЗВИТИЯ:\n1. Разобраться с нейросетями.\n2. Проходить цепочки заказов и ежедневные задачи.\n3. Экономить заряды Ларька вайба и Чилл-режима на сложные этапы.\n4. Построить команду и армию ИИ-агентов.\n\nТекущий уровень: ${state.level} | Портфолио: ${state.portfolio} кейсов.`,
       },
     ];
 
@@ -1387,7 +1718,7 @@ window.VibeSim = window.VibeSim || {};
         icon: '🚀',
         name: 'raketka_bot_fixed.py',
         meta: '18 КБ • Починенный бот',
-        content: `# Починенный Telegram-бот для Ракетки\n# Все 5 багов исправлены под присмотром дефферов!\nfrom aiogram import Bot, Dispatcher\n\n# Коэффициент больше не улетает в -999x\nMIN_MULTIPLIER = 1.00\n# Токен надёжно спрятан в .env`,
+        content: `# Починенный Telegram-бот для Ракетки\n# Все 5 багов исправлены под присмотром дефферов!\nfrom aiogram import Bot, Dispatcher\nMIN_MULTIPLIER = 1.00`,
       });
     }
 
@@ -1395,7 +1726,7 @@ window.VibeSim = window.VibeSim || {};
       files.push({
         id: `client_${client}`,
         icon: '📦',
-        name: `project_${client.replace('@', '')}.zip`,
+        name: `project_${client.replace('@', '').replace(/[^a-zA-Z0-9_а-яА-Я]/g, '')}.zip`,
         meta: `${info.orders} зак. • ${fmtUsd(info.revenue)}`,
         content: `Клиент: ${client}\nВыполнено заказов: ${info.orders}\nСуммарная выручка: ${fmtUsd(info.revenue)}\nСтатус: Сдано и оплачено ✅`,
       });
@@ -1456,7 +1787,7 @@ window.VibeSim = window.VibeSim || {};
     `;
   }
 
-  // --- SHARED ACTIVE ORDER WORKBENCH (used in both "Заказы" and "Telegram") ---
+  // --- SHARED ACTIVE ORDER WORKBENCH ---
   function renderActiveOrderWorkbench() {
     const ao = state.activeOrder;
     if (!ao) return '';
@@ -1483,6 +1814,13 @@ window.VibeSim = window.VibeSim || {};
             <div class="progress-fill" style="width:${pct}%"></div>
           </div>
 
+          ${ao.twist ? `
+            <div class="twist-banner ${ao.twist.type || ''}">
+              <strong>🎲 ${esc(ao.twist.title)}</strong><br/>
+              <span style="color:#d8e4ff;">${esc(ao.twist.desc)}</span>
+            </div>
+          ` : ''}
+
           ${bug.active ? `
             <div class="bug-alert-card">
               <div>
@@ -1498,7 +1836,7 @@ window.VibeSim = window.VibeSim || {};
 
           ${bug.resolved ? `
             <div style="font-size:12px; color:#00f59b; font-weight:700; margin-bottom:10px;">
-              ✅ Случайный баг успешно устранён! Код чист (+20% бонус при сдаче).
+              ✅ Случайный баг устранён! Код чист (+20% бонус при сдаче).
             </div>
           ` : ''}
 
@@ -1509,7 +1847,7 @@ window.VibeSim = window.VibeSim || {};
                  </button>`
               : `<button class="btn btn-gold btn-lg" style="flex:1" data-action="order-submit">
                    ${bug.active
-                     ? `😬 Сдать с неисправленным багом (риск штрафа -35%)`
+                     ? `😬 Сдать с неисправленным багом (штраф -35%)`
                      : `✅ Сдать проект (+${fmtDisplayMoney(Math.round(ao.pay * bonusMult))})`}
                  </button>`
             }
@@ -1520,52 +1858,224 @@ window.VibeSim = window.VibeSim || {};
     `;
   }
 
-  // --- 4. ORDERS APP (Starter Tasks + Full Workbench) ---
+  // --- 4. ORDERS APP (Expanded Dynamic Tasks + Chains + Daily + Special/Event Tasks) ---
+  function checkTaskRequirements(t) {
+    if (t.minLevel && state.level < t.minLevel) return `Нужен Ур. ${t.minLevel}`;
+    if (t.reqSkill && state.skill < t.reqSkill) return `Нужен Скилл ${t.reqSkill}`;
+    if (t.reqEnergy && state.energy < t.reqEnergy) return `Нужна Энергия ${t.reqEnergy}%+`;
+    if (t.maxPanic !== undefined && state.panic > t.maxPanic) return `Стресс должен быть ≤ ${t.maxPanic}%`;
+    if (t.reqAgents && getTotalAgents() < t.reqAgents) return `Нужно ${t.reqAgents} ИИ-агентов`;
+    return null;
+  }
+
   function renderOrdersApp() {
     const bugPct = Math.round(getBugEventChance() * 100);
     const qaAuto = (state.agents.qa_agent || 0) > 0;
+    const filter = state.ordersFilter || 'all';
+
+    // Dynamic difficulty tier label
+    const tierBadge =
+      state.level <= 3
+        ? '🟢 Начальный тир'
+        : state.level <= 7
+        ? '🟡 Средний тир (простые скрыты)'
+        : '🔴 Экспертный тир';
+
+    // Filter dynamic catalog: hide tasks above maxLevel (so easy tasks automatically disappear!)
+    const dynamicTasks = DATA.TASK_CATALOG.filter((t) => {
+      if (t.oneTime && state.completedSpecialTasks[t.id]) return false;
+      if (t.reqAchievement && !state.achievements[t.reqAchievement]) return false;
+      if (t.maxLevel && state.level > t.maxLevel) return false;
+      // Show current level tasks plus next-level preview (+1)
+      if (t.minLevel && t.minLevel > state.level + 1) return false;
+      return true;
+    });
+
+    const regularTasks = dynamicTasks.filter((t) => t.category !== 'special');
+    const specialTasks = dynamicTasks.filter((t) => t.category === 'special');
+    const readyDailyCount = state.dailyTasks.filter((d) => !d.claimed && d.progress >= d.target).length;
+    const dailyTimerStr = `${Math.floor(state.dailyResetTimer / 60)}:${String(Math.floor(state.dailyResetTimer % 60)).padStart(2, '0')}`;
 
     let html = `
       <div class="scene-header">
         <div>
-          <div class="scene-title">💼 Заказы — Рабочая среда (Вайб-IDE)</div>
+          <div class="scene-title">💼 Заказы — Центр заданий</div>
           <div class="scene-subtitle">
-            Выполняй задачи, получай опыт и деньги • Риск случайного бага: <strong>${bugPct}%</strong> ${qaAuto ? '(QA-Agent активен)' : `(Ур. ${state.level})`}
+            ${tierBadge} • Риск бага: <strong>${bugPct}%</strong> ${qaAuto ? '(QA-Agent)' : `(Ур. ${state.level})`} • Множитель: x${getPayMultiplier().toFixed(2)}
           </div>
         </div>
-        <span class="scene-badge">МНОЖИТЕЛЬ: x${getPayMultiplier().toFixed(2)}</span>
+        <span class="scene-badge">УР. ${state.level}</span>
       </div>
     `;
 
     html += renderActiveOrderWorkbench();
 
-    html += `<h3 style="font-size:13.5px; color:#00f59b; margin-bottom:8px;">🧩 Начальные мини-заказы (доступны с Ур. 1)</h3>`;
-    html += `<div class="cards-grid" style="margin-bottom:16px;">`;
-    DATA.STARTER_TASKS.forEach((t) => {
-      const locked = state.level < t.minLevel;
-      const calcPay = Math.round(t.pay * getPayMultiplier());
-      html += `
-        <div class="item-card">
-          <div>
-            <div class="item-head">
-              <div class="item-title">${esc(t.title)}</div>
-              <div class="item-price">${fmtDisplayMoney(calcPay)}</div>
+    // Clean Category Filter Bar
+    html += `
+      <div class="task-filter-bar">
+        <button class="filter-pill ${filter === 'all' ? 'active' : ''}" data-action="set-orders-filter" data-filter="all">📋 Все</button>
+        <button class="filter-pill ${filter === 'main' ? 'active' : ''}" data-action="set-orders-filter" data-filter="main">💼 По уровню (${regularTasks.length})</button>
+        <button class="filter-pill ${filter === 'chains' ? 'active' : ''}" data-action="set-orders-filter" data-filter="chains">⛓️ Цепочки</button>
+        <button class="filter-pill ${filter === 'daily' ? 'active' : ''}" data-action="set-orders-filter" data-filter="daily">📅 Ежедневные ${readyDailyCount ? `(${readyDailyCount}!)` : ''}</button>
+        <button class="filter-pill ${filter === 'special' ? 'active' : ''}" data-action="set-orders-filter" data-filter="special">✨ Особые (${specialTasks.length + state.eventTasks.length})</button>
+      </div>
+    `;
+
+    // 1. URGENT EVENT TASKS + SPECIAL ACHIEVEMENT TASKS
+    if ((filter === 'all' || filter === 'special') && (state.eventTasks.length > 0 || specialTasks.length > 0)) {
+      html += `<h3 style="font-size:13px; color:#fbbf24; margin-bottom:8px;">✨ Особые и Событийные задания</h3>`;
+      html += `<div class="cards-grid" style="margin-bottom:14px;">`;
+
+      state.eventTasks.forEach((et) => {
+        const calcPay = Math.round(et.pay * getPayMultiplier());
+        html += `
+          <div class="item-card enterprise">
+            <div>
+              <div class="item-head">
+                <div class="item-title">${esc(et.title)}</div>
+                <div class="item-price" style="color:#fbbf24">${fmtDisplayMoney(calcPay)}</div>
+              </div>
+              <div style="font-size:11px; color:#fde68a; margin:3px 0;">${esc(et.client)} • Шагов: ${et.steps} • +${et.xp} XP</div>
+              <div class="item-desc">${esc(et.desc)}</div>
             </div>
-            <div style="font-size:11px; color:#38bdf8; margin:3px 0;">${esc(t.client)} • Шагов: ${t.steps} • +${t.xp} XP</div>
-            <div class="item-desc">${esc(t.desc)}</div>
+            <button class="btn btn-gold" data-action="take-event-task" data-uid="${esc(et.uid)}" ${state.activeOrder ? 'disabled' : ''}>
+              ${state.activeOrder ? 'Заверши текущий заказ' : '🔥 Взять срочное задание'}
+            </button>
           </div>
-          <button class="btn btn-primary" data-action="take-starter" data-id="${t.id}" ${locked || state.activeOrder ? 'disabled' : ''}>
-            ${locked ? `🔒 Нужен Ур. ${t.minLevel}` : state.activeOrder ? 'Уже в работе' : 'Взять задачу'}
-          </button>
+        `;
+      });
+
+      specialTasks.forEach((st) => {
+        const lockReason = checkTaskRequirements(st);
+        const calcPay = Math.round(st.pay * getPayMultiplier());
+        html += `
+          <div class="item-card enterprise">
+            <div>
+              <div class="item-head">
+                <div class="item-title">${esc(st.title)}</div>
+                <div class="item-price" style="color:#fbbf24">${fmtDisplayMoney(calcPay)}</div>
+              </div>
+              <div style="font-size:11px; color:#cbd5e1; margin:3px 0;">${esc(st.client)} • Шагов: ${st.steps} • +${st.xp} XP</div>
+              <div class="item-desc">${esc(st.desc)}</div>
+            </div>
+            <button class="btn btn-gold" data-action="take-catalog-task" data-id="${st.id}" ${lockReason || state.activeOrder ? 'disabled' : ''}>
+              ${lockReason ? `🔒 ${lockReason}` : state.activeOrder ? 'Занят заказом' : '✨ Взять особое задание'}
+            </button>
+          </div>
+        `;
+      });
+
+      html += `</div>`;
+    }
+
+    // 2. DAILY / PERIODIC CHALLENGES
+    if (filter === 'all' || filter === 'daily') {
+      html += `
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <h3 style="font-size:13px; color:#38bdf8;">📅 Периодические задания (восстанавливают Ларёк и Чилл!)</h3>
+          <span style="font-size:11px; color:#9aa8c7; font-family:'JetBrains Mono', monospace;" id="daily-reset-label">Обновление: ${dailyTimerStr}</span>
+        </div>
+        <div class="cards-grid" style="margin-bottom:14px;">
+          ${state.dailyTasks
+            .map((d) => {
+              const done = d.progress >= d.target;
+              return `
+                <div class="item-card ${d.claimed ? 'owned' : ''}">
+                  <div>
+                    <div class="item-head">
+                      <div class="item-title">${esc(d.title)}</div>
+                      <span class="chain-progress-tag">${d.progress}/${d.target}</span>
+                    </div>
+                    <div class="item-desc" style="margin-top:5px;">Награда: <strong style="color:#00f59b">${esc(d.rewardLabel)}</strong></div>
+                  </div>
+                  <button class="btn ${d.claimed ? 'btn-ghost' : done ? 'btn-primary' : 'btn-ghost'}"
+                    data-action="claim-daily" data-id="${d.id}" ${d.claimed || !done ? 'disabled' : ''}>
+                    ${d.claimed ? '✅ Получено' : done ? '🎁 Забрать награду!' : `В процессе (${d.progress}/${d.target})`}
+                  </button>
+                </div>
+              `;
+            })
+            .join('')}
         </div>
       `;
-    });
-    html += `</div>`;
+    }
+
+    // 3. MULTI-STAGE QUEST CHAINS
+    if (filter === 'all' || filter === 'chains') {
+      html += `<h3 style="font-size:13px; color:#a855f7; margin-bottom:8px;">⛓️ Многоэтапные цепочки заданий</h3>`;
+      html += `<div class="cards-grid" style="margin-bottom:14px;">`;
+      DATA.QUEST_CHAINS.forEach((chain) => {
+        const doneCount = state.chainProgress[chain.id] || 0;
+        const finished = doneCount >= chain.stages.length;
+        const stage = chain.stages[Math.min(doneCount, chain.stages.length - 1)];
+        const lockedByLv = state.level < chain.minLevel;
+        const calcPay = Math.round(stage.pay * getPayMultiplier());
+
+        html += `
+          <div class="item-card ${finished ? 'owned' : ''}">
+            <div>
+              <div class="item-head">
+                <div class="item-title">${chain.icon} ${esc(chain.name)}</div>
+                <span class="chain-progress-tag">${doneCount}/${chain.stages.length}</span>
+              </div>
+              ${finished
+                ? `<div class="item-desc" style="margin-top:6px; color:#00f59b;">✅ Вся цепочка полностью завершена!</div>`
+                : `<div style="font-size:12px; font-weight:700; color:#e2e8f0; margin-top:6px;">${esc(stage.title)}</div>
+                   <div style="font-size:11px; color:#38bdf8; margin:3px 0;">${fmtDisplayMoney(calcPay)} • Шагов: ${stage.steps} • +${stage.xp} XP</div>
+                   <div class="item-desc">${esc(stage.desc)}</div>`
+              }
+            </div>
+            ${finished
+              ? `<button class="btn btn-ghost" disabled>🏆 Цепочка пройдена</button>`
+              : `<button class="btn btn-cyan" data-action="take-chain-stage" data-chain="${chain.id}" ${lockedByLv || state.activeOrder ? 'disabled' : ''}>
+                   ${lockedByLv ? `🔒 Нужен Ур. ${chain.minLevel}` : state.activeOrder ? 'Занят заказом' : `▶ Начать этап ${doneCount + 1}/${chain.stages.length}`}
+                 </button>`
+            }
+          </div>
+        `;
+      });
+      html += `</div>`;
+    }
+
+    // 4. DYNAMIC LEVEL-SCALED TASKS (Easy ones disappear as you level up!)
+    if (filter === 'all' || filter === 'main') {
+      html += `<h3 style="font-size:13px; color:#00f59b; margin-bottom:8px;">💼 Актуальные задания под твой уровень (Ур. ${state.level})</h3>`;
+      html += `<div class="cards-grid" style="margin-bottom:14px;">`;
+      regularTasks.forEach((t) => {
+        const lockReason = checkTaskRequirements(t);
+        const calcPay = Math.round(t.pay * getPayMultiplier());
+        const conds = [];
+        if (t.reqSkill) conds.push(`Скилл ${t.reqSkill}+`);
+        if (t.reqEnergy) conds.push(`Энергия ${t.reqEnergy}%+`);
+        if (t.maxPanic !== undefined) conds.push(`Стресс ≤${t.maxPanic}%`);
+        if (t.reqAgents) conds.push(`Агентов ${t.reqAgents}+`);
+
+        html += `
+          <div class="item-card">
+            <div>
+              <div class="item-head">
+                <div class="item-title">${esc(t.title)}</div>
+                <div class="item-price">${fmtDisplayMoney(calcPay)}</div>
+              </div>
+              <div style="font-size:11px; color:#38bdf8; margin:3px 0;">
+                ${esc(t.client)} • Шагов: ${t.steps} • +${t.xp} XP
+              </div>
+              ${conds.length ? `<div style="font-size:10.5px; color:#fbbf24; margin-bottom:4px;">Условия: ${conds.join(' • ')}</div>` : ''}
+              <div class="item-desc">${esc(t.desc)}</div>
+            </div>
+            <button class="btn btn-primary" data-action="take-catalog-task" data-id="${t.id}" ${lockReason || state.activeOrder ? 'disabled' : ''}>
+              ${lockReason ? `🔒 ${lockReason}` : state.activeOrder ? 'Уже в работе' : 'Взять задачу'}
+            </button>
+          </div>
+        `;
+      });
+      html += `</div>`;
+    }
 
     if (state.chapter >= 6) {
       html += `
-        <div class="story-box" style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-          <span>💬 Крупные коммерческие заказы и энтерпрайз-контракты доступны в <strong>Telegram</strong>!</span>
+        <div class="story-box" style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:0;">
+          <span>💬 Коммерческие заказы и энтерпрайз-контракты также доступны в <strong>Telegram</strong>!</span>
           <button class="btn btn-cyan" data-action="open-app" data-app="telegram">Открыть 💬 Telegram</button>
         </div>
       `;
@@ -1615,7 +2125,7 @@ window.VibeSim = window.VibeSim || {};
         <div class="item-card">
           <div>
             <div class="item-title">🧠 Тренировка промпт-инжиниринга</div>
-            <div class="item-desc" style="margin-top:5px;">Протестируй новый системный промпт: +2 Скилла и +18 XP за 12 энергии.</div>
+            <div class="item-desc" style="margin-top:5px;">Протестируй системный промпт: +2 Скилла и +18 XP за 12 энергии.</div>
           </div>
           <button class="btn btn-cyan" data-action="ai-practice" ${state.energy < 12 ? 'disabled' : ''}>
             ✨ Потренироваться (+18 XP)
@@ -1633,20 +2143,29 @@ window.VibeSim = window.VibeSim || {};
       <div class="scene-header">
         <div>
           <div class="scene-title">💬 Telegram — Заказы и Контракты</div>
-          <div class="scene-subtitle">Коммерческая биржа клиентов • Множитель оплаты: x${getPayMultiplier().toFixed(2)} • Шанс бага: ${Math.round(getBugEventChance() * 100)}%</div>
+          <div class="scene-subtitle">Коммерческая биржа клиентов • Множитель: x${getPayMultiplier().toFixed(2)} • Шанс бага: ${Math.round(getBugEventChance() * 100)}%</div>
         </div>
         <span class="scene-badge">ПОРТФОЛИО: ${state.portfolio}</span>
       </div>
     `;
 
-    if (state.chapter === 6 && state.usd >= 100) {
+    // Chapter 6 Intermediate Multi-Condition Gate ($100 + Lv 6 + 4 orders)
+    if (state.chapter === 6) {
+      const okCash = state.usd >= 100;
+      const okLv = state.level >= 6;
+      const okOrd = state.stats.ordersDone >= 4;
+      const ready = okCash && okLv && okOrd;
       html += `
-        <div class="story-box gold" style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+        <div class="story-box ${ready ? 'gold' : ''}" style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
           <div>
-            <strong>🔥 НАКОПЛЕНО $100 ЧИСТЫМИ!</strong><br/>
-            Пора открыть Браузер и купить прокси, зарубежную карту и жирную подписку!
+            <strong>${ready ? '🔥 ВСЕ ЦЕЛИ ГЛАВЫ 6 ВЫПОЛНЕНЫ!' : '🎯 Промежуточные цели до Главы 7:'}</strong><br/>
+            <span style="font-size:12.5px; color:#cbd5e1;">
+              ${okCash ? '✅' : '⬜'} Накопить $100 (${fmtUsd(state.usd)}/$100) •
+              ${okLv ? '✅' : '⬜'} Уровень 6+ (Ур. ${state.level}) •
+              ${okOrd ? '✅' : '⬜'} 4+ заказов (${state.stats.ordersDone}/4)
+            </span>
           </div>
-          <button class="btn btn-gold" data-action="goto-ch7">🌐 Перейти к Прокси и Подписке →</button>
+          ${ready ? `<button class="btn btn-gold" data-action="goto-ch7">🌐 Перейти в Главу 7 →</button>` : ''}
         </div>
       `;
     }
@@ -1660,7 +2179,9 @@ window.VibeSim = window.VibeSim || {};
         <div class="cards-grid" style="margin-bottom:16px;">
           ${DATA.ENTERPRISE_CONTRACTS.map((c) => {
             const done = !!state.enterpriseDone[c.id];
-            const locked = totalAgents < c.minAgents;
+            const needAg = totalAgents < c.minAgents;
+            const needLv = c.minLevel && state.level < c.minLevel;
+            const locked = needAg || needLv;
             return `
               <div class="item-card enterprise ${done ? 'owned' : ''}">
                 <div>
@@ -1668,11 +2189,11 @@ window.VibeSim = window.VibeSim || {};
                     <div class="item-title">${esc(c.title)}</div>
                     <div class="item-price" style="color:#fbbf24">${fmtUsd(c.pay)}</div>
                   </div>
-                  <div style="font-size:11px; color:#cbd5e1; margin:4px 0;">${esc(c.client)}</div>
+                  <div style="font-size:11px; color:#cbd5e1; margin:4px 0;">${esc(c.client)} • Ур. ${c.minLevel || 8}+ • Агентов: ${c.minAgents}+</div>
                   <div class="item-desc">${esc(c.desc)}</div>
                 </div>
                 <button class="btn ${done ? 'btn-ghost' : 'btn-gold'}" data-action="take-enterprise" data-id="${c.id}" ${done || locked || state.activeOrder ? 'disabled' : ''}>
-                  ${done ? '✅ Контракт закрыт!' : locked ? `🔒 Нужно ${c.minAgents} ИИ-агентов` : state.activeOrder ? 'Заверши текущий заказ' : '🚀 Взять контракт'}
+                  ${done ? '✅ Контракт закрыт!' : needLv ? `🔒 Нужен Ур. ${c.minLevel}` : needAg ? `🔒 Нужно ${c.minAgents} агентов` : state.activeOrder ? 'Заверши текущий заказ' : '🚀 Взять контракт'}
                 </button>
               </div>
             `;
@@ -1681,9 +2202,11 @@ window.VibeSim = window.VibeSim || {};
       `;
     }
 
+    // Filter out beginner orders at high levels so list stays relevant
+    const tgOrders = DATA.FREELANCE_ORDERS.filter((o) => !o.maxLevel || state.level <= o.maxLevel);
     html += `<h3 style="font-size:13.5px; color:#38bdf8; margin-bottom:8px;">💼 Заказы от клиентов Telegram</h3>`;
     html += `<div class="cards-grid">`;
-    DATA.FREELANCE_ORDERS.forEach((o) => {
+    tgOrders.forEach((o) => {
       const locked = state.skill < o.minSkill;
       const calcPay = Math.round(o.pay * getPayMultiplier());
       html += `
@@ -1745,27 +2268,47 @@ window.VibeSim = window.VibeSim || {};
     `;
   }
 
-  // --- 8. VIBE SHOP ("Ларёк вайба" — Unlockable Desktop App!) ---
+  // --- 8. VIBE SHOP ("Ларёк вайба" — Strict Non-Infinite Action Limits!) ---
   function renderVibeShopApp() {
     const freeSnacks = (state.team.snack_director || 0) > 0;
     const sodaCost = freeSnacks ? 0 : 3;
     const kirikiCost = freeSnacks ? 0 : 2;
     const energyPct = Math.round((state.energy / state.maxEnergy) * 100);
+    const maxUses = LIMITS.getVibeShopMax(state.level);
+    const usesLeft = state.vibeShopUses;
+    const regenSec = Math.ceil(state.vibeShopRegenTimer || 0);
+    const chillMax = LIMITS.getChillMax(state.level);
 
     return `
       <div class="scene-header">
         <div>
           <div class="scene-title">🏪 Ларёк вайба</div>
-          <div class="scene-subtitle">Топливо настоящего вайбкодера: холодная газява и хрустящие кирики</div>
+          <div class="scene-subtitle">
+            Лимит действий растёт с уровнем, но не бесконечен • Восстановление: таймер, уровень или задания
+          </div>
         </div>
-        <span class="scene-badge" id="vibeshop-live-buff">
-          ${state.chillBuffSec > 0
-            ? `🥤 ЧИЛЛ x3 (${Math.ceil(state.chillBuffSec)}с)`
-            : state.kirikiBuffSec > 0
-            ? `🥖 КИРИКИ x2 (${Math.ceil(state.kirikiBuffSec)}с)`
-            : 'Без баффа'}
-        </span>
+        <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+          <span class="limit-pill ${usesLeft <= 0 ? 'empty' : ''}" id="vibeshop-live-uses">
+            🎫 Попыток: ${usesLeft}/${maxUses}
+          </span>
+          <span class="scene-badge" id="vibeshop-live-buff">
+            ${state.chillBuffSec > 0
+              ? `🥤 ЧИЛЛ x3 (${Math.ceil(state.chillBuffSec)}с)`
+              : state.kirikiBuffSec > 0
+              ? `🥖 КИРИКИ x2 (${Math.ceil(state.kirikiBuffSec)}с)`
+              : usesLeft < maxUses
+              ? `⏳ +1 через ${regenSec}с`
+              : 'Запас полон'}
+          </span>
+        </div>
       </div>
+
+      ${usesLeft <= 0 ? `
+        <div class="story-box danger" style="padding:10px 13px; margin-bottom:12px;">
+          <strong>⏳ Лимит Ларька временно исчерпан (0/${maxUses})!</strong>
+          Следующая попытка появится через <strong id="vibeshop-regen-inline">${regenSec}с</strong>, при переходе на Ур. ${state.level + 1} или за выполнение ежедневных/цепочных заданий.
+        </div>
+      ` : ''}
 
       <div class="bars-grid" style="grid-template-columns:1fr 1fr; margin-top:0;">
         <div class="stat-card-mini">
@@ -1786,11 +2329,11 @@ window.VibeSim = window.VibeSim || {};
               <div class="item-price">${freeSnacks ? 'FREE' : '$3'}</div>
             </div>
             <div class="item-desc" style="margin-top:6px;">
-              Мгновенно восстанавливает <strong>+35 энергии</strong> и снимает <strong>-20 паники</strong>. Выпито всего: ${state.stats.sodas}.
+              Восстанавливает <strong>+35 энергии</strong> и снимает <strong>-20 паники</strong> (тратит 1 попытку). Выпито: ${state.stats.sodas}.
             </div>
           </div>
-          <button class="btn btn-cyan" data-action="drink-soda" ${state.usd < sodaCost ? 'disabled' : ''}>
-            🥤 Хлебнуть газявы (${freeSnacks ? 'Бесплатно' : '$3'})
+          <button class="btn btn-cyan" data-action="drink-soda" ${usesLeft <= 0 || state.usd < sodaCost ? 'disabled' : ''}>
+            ${usesLeft <= 0 ? '🔒 Лимит исчерпан' : `🥤 Хлебнуть газявы (${freeSnacks ? 'Бесплатно' : '$3'})`}
           </button>
         </div>
 
@@ -1801,11 +2344,11 @@ window.VibeSim = window.VibeSim || {};
               <div class="item-price">${freeSnacks ? 'FREE' : '$2'}</div>
             </div>
             <div class="item-desc" style="margin-top:6px;">
-              Даёт <strong>x2 к доходу от заказов и ИИ-агентов на 15 секунд</strong>! Съедено пачек: ${state.stats.kirikis}.
+              Даёт <strong>x2 к доходу на 15 секунд</strong> (тратит 1 попытку). Съедено пачек: ${state.stats.kirikis}.
             </div>
           </div>
-          <button class="btn btn-gold" data-action="eat-kiriki" ${state.usd < kirikiCost ? 'disabled' : ''}>
-            🥖 Похрустеть кириками (${freeSnacks ? 'Бесплатно' : '$2'})
+          <button class="btn btn-gold" data-action="eat-kiriki" ${usesLeft <= 0 || state.usd < kirikiCost ? 'disabled' : ''}>
+            ${usesLeft <= 0 ? '🔒 Лимит исчерпан' : `🥖 Похрустеть кириками (${freeSnacks ? 'Бесплатно' : '$2'})`}
           </button>
         </div>
       </div>
@@ -1813,10 +2356,14 @@ window.VibeSim = window.VibeSim || {};
       ${state.chapter >= 8 ? `
         <div class="chill-hero-banner" style="margin-bottom:0;">
           <div>
-            <div style="font-weight:900; font-size:14.5px;">🔥 Комбо Миллионера: Газява + Кирики</div>
-            <div style="font-size:12px; color:#cbd5e1;">Полная энергия + моментальный бонус + x3 доход агентов на 12 сек!</div>
+            <div style="font-weight:900; font-size:14.5px;">
+              🔥 Чилл-режим (x3) • <span class="limit-pill ${state.chillCharges <= 0 ? 'empty' : ''}">Осталось: ${state.chillCharges}/${chillMax}</span>
+            </div>
+            <div style="font-size:12px; color:#cbd5e1; margin-top:4px;">Используй с умом! Активации пополняются на новом уровне и за особые задания.</div>
           </div>
-          <button class="chill-big-btn" data-action="chill-soda-kiriki">🥤 ЗАЧИЛЛИТЬ (x3)!</button>
+          <button class="chill-big-btn" data-action="chill-soda-kiriki" ${state.chillCharges <= 0 || state.chillBuffSec > 0 ? 'disabled' : ''}>
+            ${state.chillBuffSec > 0 ? `🔥 АКТИВЕН (${Math.ceil(state.chillBuffSec)}с)` : state.chillCharges <= 0 ? '🔒 ЗАРЯДЫ КОНЧИЛИСЬ' : '🥤 ЗАЧИЛЛИТЬ (x3)!'}
+          </button>
         </div>
       ` : ''}
     `;
@@ -1855,9 +2402,9 @@ window.VibeSim = window.VibeSim || {};
         </span>
       </div>
 
-      <div style="display:flex; justify-content:space-between; font-size:12px; color:#9aa8c7;">
-        <span>Скамов на FanPuy: ${state.stats.scams}</span>
-        <span>Банов аккаунта: ${state.stats.bans}</span>
+      <div style="display:flex; justify-content:space-between; font-size:12px; color:#9aa8c7; flex-wrap:wrap; gap:6px;">
+        <span>Скамов: ${state.stats.scams} • Банов: ${state.stats.bans}</span>
+        <span>Событий: ${state.stats.eventsResolved || 0}</span>
         <span>Агентов: ${getTotalAgents()} • Отделов: ${getTotalTeam()}</span>
       </div>
     `;
@@ -1898,30 +2445,42 @@ window.VibeSim = window.VibeSim || {};
     `;
   }
 
-  // --- 11. AI AGENTS ---
+  // --- 11. AI AGENTS (With Strictly Limited Chill Mode!) ---
   function renderAiAgentsApp() {
     const inc = getIncomePerSec();
     const pct = Math.min(100, (state.usd / 1000000) * 100);
+    const chillMax = LIMITS.getChillMax(state.level);
+    const chillLeft = state.chillCharges;
+    const chillActive = state.chillBuffSec > 0;
 
     return `
       <div class="scene-header">
         <div>
           <div class="scene-title">🤖 AI Agents — Автоматизация и Команда</div>
-          <div class="scene-subtitle">Агенты и отделы работают 24/7, принося пассивный доход в реальном времени</div>
+          <div class="scene-subtitle">Агенты и отделы работают 24/7 • Планируй Чилл-режим стратегически!</div>
         </div>
         <span class="scene-badge" style="color:#00f59b" id="agents-live-income">+${fmtUsd(inc)}/сек</span>
       </div>
 
       <div class="chill-hero-banner">
         <div>
-          <div style="font-size:15px; font-weight:900;">
-            🥤 Чилл-режим ${state.chillBuffSec > 0 ? `<span style="color:#fbbf24">(x3 • ${Math.ceil(state.chillBuffSec)}с)</span>` : ''}
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span style="font-size:15px; font-weight:900;">
+              🥤 Чилл-режим ${chillActive ? `<span style="color:#fbbf24">(x3 • ${Math.ceil(state.chillBuffSec)}с)</span>` : ''}
+            </span>
+            <span class="limit-pill ${chillLeft <= 0 ? 'empty' : ''}">
+              Осталось: ${chillLeft}/${chillMax} (Ур. ${state.level})
+            </span>
           </div>
-          <div style="font-size:12px; color:#cbd5e1;">
-            Газява + Кирики: моментальный бонус + <strong>x3 к доходу агентов на 12 сек</strong>!
+          <div style="font-size:12px; color:#cbd5e1; margin-top:4px;">
+            ${chillLeft > 0
+              ? 'Даёт бонус + <strong>x3 к доходу агентов на 12 сек</strong>. Пополняется на новом уровне и за особые задания.'
+              : `Активации на Ур. ${state.level} исчерпаны! Перейди на Ур. ${state.level + 1} или выполни ежедневные/особые задания.`}
           </div>
         </div>
-        <button class="chill-big-btn" data-action="chill-soda-kiriki">🥤 ГАЗЯВА + КИРИКИ!</button>
+        <button class="chill-big-btn" data-action="chill-soda-kiriki" ${chillLeft <= 0 || chillActive ? 'disabled' : ''}>
+          ${chillActive ? `🔥 АКТИВЕН (${Math.ceil(state.chillBuffSec)}с)` : chillLeft <= 0 ? '🔒 ЛИМИТ ИСЧЕРПАН' : '🥤 ГАЗЯВА + КИРИКИ (x3)!'}
+        </button>
       </div>
 
       <div style="margin-bottom:14px;">
@@ -2011,7 +2570,7 @@ window.VibeSim = window.VibeSim || {};
     if (state.millionaire) {
       lbl.textContent = '👑 ИМПЕРИЯ ПОСТРОЕНА';
       txt.textContent = `Бесконечный режим • Капитал: ${fmtUsd(state.usd)}`;
-    } else if (state.chapter === 6 && state.usd >= 100) {
+    } else if (state.chapter === 6 && isCh6ReadyForCh7()) {
       lbl.textContent = '🌐 ДОСТУПНА ГЛАВА 7';
       txt.textContent = 'Открой Браузер: купи прокси, заруб. карту и подписку ULTRA MAX!';
     } else {
@@ -2035,6 +2594,17 @@ window.VibeSim = window.VibeSim || {};
     const achCount = document.getElementById('tb-ach-count');
     if (achCount) achCount.textContent = `${Object.keys(state.achievements).length}/${DATA.ACHIEVEMENTS.length}`;
 
+    const glitchPill = document.getElementById('tb-glitch-pill');
+    if (glitchPill) {
+      if (state.activeGlitch && state.activeGlitch.remainingSec > 0) {
+        glitchPill.classList.remove('hidden');
+        glitchPill.textContent = `${state.activeGlitch.name.split(' ')[0]} ${Math.ceil(state.activeGlitch.remainingSec)}с`;
+        glitchPill.title = state.activeGlitch.name;
+      } else {
+        glitchPill.classList.add('hidden');
+      }
+    }
+
     const buffPill = document.getElementById('tb-buff-pill');
     if (buffPill) {
       if (state.chillBuffSec > 0) {
@@ -2048,12 +2618,23 @@ window.VibeSim = window.VibeSim || {};
       }
     }
 
-    // Live-update open window numeric badges & buy button disabled states without re-rendering full DOM
+    // Live-update timed event countdown without rebuilding DOM
+    const rebTimer = document.getElementById('reb-timer-val');
+    if (rebTimer && state.activeRandomEvent && state.activeRandomEvent.remainingSec > 0) {
+      rebTimer.textContent = `⏱️ ${Math.ceil(state.activeRandomEvent.remainingSec)}с`;
+    }
+
+    // Live-update open window numeric badges
     const shopBal = document.getElementById('shop-live-balance');
     if (shopBal) shopBal.textContent = `БАЛАНС: ${fmtUsd(state.usd)}`;
 
     const pcBal = document.getElementById('pc-live-balance');
     if (pcBal) pcBal.textContent = fmtDisplayMoney(state.usd);
+
+    const dailyLbl = document.getElementById('daily-reset-label');
+    if (dailyLbl) {
+      dailyLbl.textContent = `Обновление: ${Math.floor(state.dailyResetTimer / 60)}:${String(Math.floor(state.dailyResetTimer % 60)).padStart(2, '0')}`;
+    }
 
     const finBal = document.getElementById('finance-live-balance');
     if (finBal) {
@@ -2078,13 +2659,19 @@ window.VibeSim = window.VibeSim || {};
     }
 
     const vsBuff = document.getElementById('vibeshop-live-buff');
+    const vsInline = document.getElementById('vibeshop-regen-inline');
     if (vsBuff) {
+      const maxU = LIMITS.getVibeShopMax(state.level);
+      const rs = Math.ceil(state.vibeShopRegenTimer || 0);
       vsBuff.textContent =
         state.chillBuffSec > 0
           ? `🥤 ЧИЛЛ x3 (${Math.ceil(state.chillBuffSec)}с)`
           : state.kirikiBuffSec > 0
           ? `🥖 КИРИКИ x2 (${Math.ceil(state.kirikiBuffSec)}с)`
-          : 'Без баффа';
+          : state.vibeShopUses < maxU
+          ? `⏳ +1 через ${rs}с`
+          : 'Запас полон';
+      if (vsInline) vsInline.textContent = `${rs}с`;
     }
 
     document.querySelectorAll('[data-action="buy-agent"]').forEach((btn) => {
@@ -2104,7 +2691,7 @@ window.VibeSim = window.VibeSim || {};
   function checkMilestones() {
     if (state.chapter === 6 && state.usd >= 100 && !state.achievements.ach_100) {
       unlockAchievement('ach_100');
-      toast('💵 Накоплено $100 чистыми! Открой Браузер для Главы 7!', 'ok');
+      toast('💵 Первые чистые $100 заработаны! Проверь цели Главы 6 в Telegram.', 'ok');
       updateQuestWidget();
       renderDesktopIcons();
       refreshWindowContent('telegram');
@@ -2131,9 +2718,20 @@ window.VibeSim = window.VibeSim || {};
     state.clientHistory[client].revenue += earnedUsd;
   }
 
+  function startOrderObject(obj) {
+    AudioSFX.notify();
+    state.activeOrder = {
+      ...obj,
+      progress: 0,
+      clicksMade: 0,
+      twist: null,
+      bugEvent: createOrderBugEvent(obj.steps),
+    };
+    refreshAllOpenWindows();
+  }
+
   function handleAction(action, el) {
     switch (action) {
-      // --- WINDOW & DESKTOP CONTROLS ---
       case 'open-app':
         openApp(el.dataset.app);
         break;
@@ -2141,49 +2739,29 @@ window.VibeSim = window.VibeSim || {};
       case 'taskbar-app': {
         const id = el.dataset.app;
         const win = openWindows.find((w) => w.id === id);
-        if (!win) {
-          openApp(id);
-        } else if (win.minimized) {
+        if (!win) openApp(id);
+        else if (win.minimized) {
           win.minimized = false;
           const dom = document.getElementById(`win-${id}`);
           if (dom) dom.classList.remove('minimized');
           focusWindow(id);
-        } else if (focusedAppId === id) {
-          minimizeWindow(id);
-        } else {
-          focusWindow(id);
-        }
+        } else if (focusedAppId === id) minimizeWindow(id);
+        else focusWindow(id);
         break;
       }
 
-      case 'win-minimize':
-        minimizeWindow(el.dataset.app);
-        break;
-
-      case 'win-maximize':
-        toggleMaximizeWindow(el.dataset.app);
-        break;
-
-      case 'win-close':
-        closeWindow(el.dataset.app);
-        break;
+      case 'win-minimize': minimizeWindow(el.dataset.app); break;
+      case 'win-maximize': toggleMaximizeWindow(el.dataset.app); break;
+      case 'win-close': closeWindow(el.dataset.app); break;
 
       case 'close-overlay':
         AudioSFX.click();
         clearOverlay();
         break;
 
-      case 'show-victory':
-        showVictoryModal();
-        break;
-
-      case 'start-new-confirmed':
-        startNewGameConfirmed();
-        break;
-
-      case 'confirm-reset-prompt':
-        showConfirmNewGameModal();
-        break;
+      case 'show-victory': showVictoryModal(); break;
+      case 'start-new-confirmed': startNewGameConfirmed(); break;
+      case 'confirm-reset-prompt': showConfirmNewGameModal(); break;
 
       case 'toggle-sound-modal': {
         const on = AudioSFX.toggle();
@@ -2192,24 +2770,32 @@ window.VibeSim = window.VibeSim || {};
         break;
       }
 
-      case 'set-wallpaper': {
+      case 'set-wallpaper':
         AudioSFX.click();
         state.wallpaper = el.dataset.wp;
         applyWallpaper();
         saveState();
         showSettingsModal();
         break;
-      }
 
-      case 'preview-file': {
+      case 'preview-file':
         AudioSFX.click();
         selectedFilePreview = el.dataset.file;
         refreshWindowContent('files');
         break;
-      }
 
-      // --- PROLOGUE ---
-      case 'watch-tiktok': {
+      case 'set-orders-filter':
+        AudioSFX.click();
+        state.ordersFilter = el.dataset.filter || 'all';
+        refreshWindowContent('orders');
+        break;
+
+      case 'resolve-random-event':
+        resolveActiveRandomEvent(Number(el.dataset.idx));
+        break;
+
+      // --- PROLOGUE & STORY CHAPTERS 1..5 ---
+      case 'watch-tiktok':
         AudioSFX.click();
         state.flags.tiktokProgress = Math.min(100, (state.flags.tiktokProgress || 0) + 34);
         state.ego = Math.min(40, state.ego + 10);
@@ -2217,21 +2803,18 @@ window.VibeSim = window.VibeSim || {};
         if (state.flags.tiktokProgress >= 100) AudioSFX.notify();
         refreshAllOpenWindows();
         break;
-      }
 
-      case 'finish-prologue': {
+      case 'finish-prologue':
         AudioSFX.levelUp();
         unlockAchievement('ach_tiktok');
         state.chapter = 1;
         state.flags.deepseekStep = 0;
-        addXp(70);
+        addXp(95);
         checkAppUnlocks(false);
         refreshAllOpenWindows();
         openApp('ai_assistant');
         break;
-      }
 
-      // --- CHAPTER 1: DEEPSEEK ---
       case 'deepseek-prompt': {
         if (state.flags.deepseekThinking) return;
         AudioSFX.type();
@@ -2243,58 +2826,50 @@ window.VibeSim = window.VibeSim || {};
           AudioSFX.error();
           shakeScreen();
           state.panic = Math.min(45, state.panic + 12);
-          if (state.flags.deepseekStep >= DATA.DEEPSEEK_ATTEMPTS.length) {
-            unlockAchievement('ach_deepseek');
-          }
+          if (state.flags.deepseekStep >= DATA.DEEPSEEK_ATTEMPTS.length) unlockAchievement('ach_deepseek');
           refreshAllOpenWindows();
         }, 650);
         break;
       }
 
-      case 'goto-ch2': {
+      case 'goto-ch2':
         AudioSFX.levelUp();
         state.chapter = 2;
         state.flags.ch2Sub = 'download';
-        addXp(65);
+        addXp(80);
         refreshAllOpenWindows();
         openApp('browser');
         break;
-      }
 
-      // --- CHAPTER 2: TROJAN & WINDOWS ---
-      case 'download-trojan': {
+      case 'download-trojan':
         state.flags.ch2Sub = 'trojan';
         state.panic = 85;
         refreshAllOpenWindows();
         showTrojanStorm();
         break;
-      }
 
       case 'close-trojan-overlay':
-      case 'start-bios': {
+      case 'start-bios':
         AudioSFX.click();
         clearOverlay();
         state.flags.ch2Sub = 'bios';
         refreshAllOpenWindows();
         break;
-      }
 
-      case 'bios-boot-usb': {
+      case 'bios-boot-usb':
         AudioSFX.click();
         state.flags.ch2Sub = 'format';
         refreshAllOpenWindows();
         break;
-      }
 
-      case 'format-disk': {
+      case 'format-disk':
         AudioSFX.click();
         state.flags.ch2Sub = 'install';
         state.flags.winProgress = 0;
         refreshAllOpenWindows();
         break;
-      }
 
-      case 'win-install-click': {
+      case 'win-install-click':
         AudioSFX.type();
         state.flags.winProgress = Math.min(100, (state.flags.winProgress || 0) + 20);
         spawnFloatPop('+20% WINDOWS 🪟', '#38bdf8');
@@ -2305,20 +2880,17 @@ window.VibeSim = window.VibeSim || {};
         }
         refreshAllOpenWindows();
         break;
-      }
 
-      case 'goto-ch3': {
+      case 'goto-ch3':
         AudioSFX.levelUp();
         state.chapter = 3;
         state.flags.ch3Sub = 'hello';
-        addXp(95);
+        addXp(110);
         refreshAllOpenWindows();
         openApp('ai_assistant');
         break;
-      }
 
-      // --- CHAPTER 3: CHATGPT FREE ---
-      case 'gpt-send-hello': {
+      case 'gpt-send-hello':
         AudioSFX.error();
         shakeScreen();
         state.flags.ch3Sub = 'kotiki';
@@ -2326,9 +2898,8 @@ window.VibeSim = window.VibeSim || {};
         spawnFloatPop('-50% ЛИМИТА! 😱', '#ff3b5c');
         refreshAllOpenWindows();
         break;
-      }
 
-      case 'gpt-send-kotiki': {
+      case 'gpt-send-kotiki':
         AudioSFX.cash();
         state.flags.ch3Sub = 'review';
         state.ego = 95;
@@ -2336,27 +2907,23 @@ window.VibeSim = window.VibeSim || {};
         spawnFloatPop('ЧСВ +85% 😎', '#a855f7');
         refreshAllOpenWindows();
         break;
-      }
 
-      case 'kotiki-meme-click': {
+      case 'kotiki-meme-click':
         AudioSFX.error();
         toast('🙀 МЯУ! Ошибка 404: Котик улетел за пределы <div>!', 'warn');
         break;
-      }
 
-      case 'goto-ch4': {
+      case 'goto-ch4':
         AudioSFX.levelUp();
         state.chapter = 4;
         state.flags.ch4Sub = 'fanpuy';
-        addXp(110);
+        addXp(130);
         checkAppUnlocks(false);
         refreshAllOpenWindows();
         openApp('browser');
         break;
-      }
 
-      // --- CHAPTER 4: FANPUY & MOM 1 ---
-      case 'buy-fanpuy': {
+      case 'buy-fanpuy':
         AudioSFX.error();
         shakeScreen();
         state.usd = Math.max(0, state.usd - 5);
@@ -2368,9 +2935,8 @@ window.VibeSim = window.VibeSim || {};
         spawnFloatPop('-500 ₽ СКАМ! 🤡', '#ff3b5c');
         refreshAllOpenWindows();
         break;
-      }
 
-      case 'start-mom-1': {
+      case 'start-mom-1':
         AudioSFX.click();
         state.flags.ch4Sub = 'mom';
         state.flags.mom1Round = 0;
@@ -2378,7 +2944,6 @@ window.VibeSim = window.VibeSim || {};
         state.flags.mom1Reply = '';
         refreshAllOpenWindows();
         break;
-      }
 
       case 'mom1-choice': {
         const idx = Number(el.dataset.idx);
@@ -2407,20 +2972,18 @@ window.VibeSim = window.VibeSim || {};
         break;
       }
 
-      case 'buy-first-plus': {
+      case 'buy-first-plus':
         AudioSFX.cash();
         state.usd = Math.max(0, state.usd - 20);
         state.chapter = 5;
         state.flags.ch5Sub = 'find';
         state.ego = 65;
-        addXp(140);
+        addXp(165);
         checkAppUnlocks(false);
         refreshAllOpenWindows();
         openApp('telegram');
         break;
-      }
 
-      // --- CHAPTER 5: ROCKET BOT + THREATS + DEFERS + FIX ---
       case 'rocket-start-call':
         AudioSFX.phoneRing();
         state.flags.ch5Sub = 'call';
@@ -2449,13 +3012,8 @@ window.VibeSim = window.VibeSim || {};
         refreshAllOpenWindows();
         break;
 
-      case 'rocket-trigger-call':
-        showThreatCallOverlay();
-        break;
-
-      case 'answer-threat-call':
-        showThreatTranscriptOverlay();
-        break;
+      case 'rocket-trigger-call': showThreatCallOverlay(); break;
+      case 'answer-threat-call': showThreatTranscriptOverlay(); break;
 
       case 'go-to-defers':
         AudioSFX.click();
@@ -2483,13 +3041,15 @@ window.VibeSim = window.VibeSim || {};
         state.flags.rocketFixed[bugId] = true;
         state.stats.bugsFixed += 1;
         state.skill += 3;
+        advanceDailyProgress('bugs', 1);
+        advanceDailyProgress('skill', 3);
         state.panic = Math.max(10, state.panic - 10);
         spawnFloatPop('BUG FIXED! +3 СКИЛЛ', '#00f59b');
         refreshAllOpenWindows();
         break;
       }
 
-      case 'finish-ch5': {
+      case 'finish-ch5':
         AudioSFX.levelUp();
         state.flags.ch5Sub = 'done';
         state.portfolio += 1;
@@ -2497,34 +3057,69 @@ window.VibeSim = window.VibeSim || {};
         recordClientOrder('@Crypto_Raketka_Boss', 0);
         state.panic = 5;
         unlockAchievement('ach_def');
-        addXp(180);
+        addXp(210);
         refreshAllOpenWindows();
         break;
-      }
 
-      case 'goto-ch6': {
+      case 'goto-ch6':
         AudioSFX.levelUp();
         state.chapter = 6;
         checkAppUnlocks(false);
         refreshAllOpenWindows();
         openApp('telegram');
         break;
-      }
 
-      // --- ORDERS ENGINE (STARTER TASKS, FREELANCE, ENTERPRISE) ---
-      case 'take-starter': {
+      // --- EXPANDED TASKS, CHAINS, DAILY & ORDERS ---
+      case 'take-catalog-task': {
         if (state.activeOrder) return;
-        const t = DATA.STARTER_TASKS.find((x) => x.id === el.dataset.id);
-        if (!t || state.level < t.minLevel) return;
-        AudioSFX.notify();
-        state.activeOrder = {
+        const t = DATA.TASK_CATALOG.find((x) => x.id === el.dataset.id);
+        if (!t || checkTaskRequirements(t)) return;
+        startOrderObject({
           ...t,
           pay: Math.round(t.pay * getPayMultiplier()),
-          progress: 0,
-          clicksMade: 0,
-          isEnterprise: false,
-          bugEvent: createOrderBugEvent(t.steps),
-        };
+          sourceType: 'catalog',
+        });
+        break;
+      }
+
+      case 'take-chain-stage': {
+        if (state.activeOrder) return;
+        const chain = DATA.QUEST_CHAINS.find((c) => c.id === el.dataset.chain);
+        if (!chain || state.level < chain.minLevel) return;
+        const idx = state.chainProgress[chain.id] || 0;
+        const stage = chain.stages[idx];
+        if (!stage) return;
+        startOrderObject({
+          ...stage,
+          pay: Math.round(stage.pay * getPayMultiplier()),
+          sourceType: 'chain',
+          chainId: chain.id,
+        });
+        break;
+      }
+
+      case 'take-event-task': {
+        if (state.activeOrder) return;
+        const et = state.eventTasks.find((x) => x.uid === el.dataset.uid);
+        if (!et) return;
+        startOrderObject({
+          ...et,
+          pay: Math.round(et.pay * getPayMultiplier()),
+          sourceType: 'eventTask',
+        });
+        break;
+      }
+
+      case 'claim-daily': {
+        const d = state.dailyTasks.find((x) => x.id === el.dataset.id);
+        if (!d || d.claimed || d.progress < d.target) return;
+        d.claimed = true;
+        AudioSFX.cash();
+        addMoneyUsd(d.rewardUsd);
+        addXp(d.rewardXp);
+        if (d.rewardVibeShop) addVibeShopUses(d.rewardVibeShop);
+        if (d.rewardChill) addChillCharges(d.rewardChill);
+        toast(`🎁 Награда получена: ${d.rewardLabel}!`, 'ok');
         refreshAllOpenWindows();
         break;
       }
@@ -2533,16 +3128,11 @@ window.VibeSim = window.VibeSim || {};
         if (state.activeOrder) return;
         const o = DATA.FREELANCE_ORDERS.find((x) => x.id === el.dataset.id);
         if (!o || state.skill < o.minSkill) return;
-        AudioSFX.notify();
-        state.activeOrder = {
+        startOrderObject({
           ...o,
           pay: Math.round(o.pay * getPayMultiplier()),
-          progress: 0,
-          clicksMade: 0,
-          isEnterprise: false,
-          bugEvent: createOrderBugEvent(o.steps),
-        };
-        refreshAllOpenWindows();
+          sourceType: 'telegram',
+        });
         break;
       }
 
@@ -2550,15 +3140,12 @@ window.VibeSim = window.VibeSim || {};
         if (state.activeOrder) return;
         const c = DATA.ENTERPRISE_CONTRACTS.find((x) => x.id === el.dataset.id);
         if (!c || state.enterpriseDone[c.id]) return;
-        AudioSFX.notify();
-        state.activeOrder = {
+        if (getTotalAgents() < c.minAgents || (c.minLevel && state.level < c.minLevel)) return;
+        startOrderObject({
           ...c,
-          progress: 0,
-          clicksMade: 0,
+          sourceType: 'enterprise',
           isEnterprise: true,
-          bugEvent: createOrderBugEvent(c.steps),
-        };
-        refreshAllOpenWindows();
+        });
         break;
       }
 
@@ -2569,10 +3156,15 @@ window.VibeSim = window.VibeSim || {};
         const stepGain = state.upgrades.cursor_ide ? 2 : 1;
         ao.clicksMade = (ao.clicksMade || 0) + 1;
         let nextProgress = Math.min(ao.steps, ao.progress + stepGain);
-        state.energy = Math.max(0, state.energy - (state.upgrades.chair ? 4 : 7));
 
-        // Check randomized bug event (NEVER on first click, NEVER after completion!)
+        let energyDrain = state.upgrades.chair ? 4 : 7;
+        if (state.activeGlitch && state.activeGlitch.id === 'vibe_flow') energyDrain = 0;
+        if (state.activeGlitch && state.activeGlitch.id === 'ai_overload') energyDrain += 3;
+        state.energy = Math.max(0, state.energy - energyDrain);
+
+        // 1. Check randomized bug event (NEVER on 1st click, NEVER after completion!)
         const bug = ao.bugEvent;
+        let bugJustTriggered = false;
         if (
           bug &&
           bug.scheduled &&
@@ -2582,15 +3174,19 @@ window.VibeSim = window.VibeSim || {};
           nextProgress >= bug.triggerStep
         ) {
           bug.active = true;
-          // Ensure bug appears before task finishes
-          if (nextProgress >= ao.steps) {
-            nextProgress = ao.steps - 1;
-          }
+          bugJustTriggered = true;
+          if (nextProgress >= ao.steps) nextProgress = ao.steps - 1;
           AudioSFX.error();
           toast(`🐛 Возник баг: ${bug.bugTitle}`, 'warn');
         }
 
         ao.progress = nextProgress;
+
+        // 2. Maybe trigger an unexpected mid-order twist (not on same click as bug)
+        if (!bugJustTriggered) {
+          maybeTriggerOrderTwist(ao);
+        }
+
         spawnFloatPop(`+${stepGain} ШАГ ⚡`, '#38bdf8');
         refreshAllOpenWindows();
         break;
@@ -2604,8 +3200,10 @@ window.VibeSim = window.VibeSim || {};
         ao.bugEvent.resolved = true;
         state.stats.bugsFixed += 1;
         state.skill += 3;
-        addXp(20);
-        spawnFloatPop('БАГ ПОФИКШЕН! +20 XP 🛠️', '#00f59b');
+        advanceDailyProgress('bugs', 1);
+        advanceDailyProgress('skill', 3);
+        addXp(22);
+        spawnFloatPop('БАГ ПОФИКШЕН! +22 XP 🛠️', '#00f59b');
         refreshAllOpenWindows();
         break;
       }
@@ -2621,6 +3219,7 @@ window.VibeSim = window.VibeSim || {};
         if (!ao || ao.progress < ao.steps) return;
         const bug = ao.bugEvent || { active: false, resolved: false };
         let finalPay = ao.pay;
+        let cleanDelivery = false;
 
         if (bug.active) {
           finalPay = Math.round(ao.pay * 0.65);
@@ -2629,20 +3228,60 @@ window.VibeSim = window.VibeSim || {};
           toast(`😬 Сдано с багом! Оплата урезана до ${fmtDisplayMoney(finalPay)}.`, 'warn');
         } else if (bug.resolved) {
           finalPay = Math.round(ao.pay * 1.2);
+          cleanDelivery = true;
           AudioSFX.cash();
           toast(`✅ Идеально после фикса! +${fmtDisplayMoney(finalPay)} (+20% чаевые)`, 'ok');
         } else {
           finalPay = Math.round(ao.pay * 1.1);
+          cleanDelivery = true;
           AudioSFX.cash();
           toast(`✅ Чистая сдача без багов! +${fmtDisplayMoney(finalPay)}`, 'ok');
         }
 
+        // Hidden condition bonus check from mid-order twist!
+        if (ao.twist && ao.twist.hiddenCheck) {
+          const energyPct = (state.energy / state.maxEnergy) * 100;
+          if (ao.twist.hiddenCheck === 'high_energy' && energyPct >= 55) {
+            const extra = Math.round(finalPay * 0.35);
+            finalPay += extra;
+            toast(`✨ Скрытое условие выполнено (Энергия ≥55%): +${fmtDisplayMoney(extra)}!`, 'ach');
+          } else if (ao.twist.hiddenCheck === 'low_panic' && state.panic <= 35) {
+            const extra = Math.round(finalPay * 0.3);
+            finalPay += extra;
+            toast(`✨ Хладнокровие окупилось (Стресс ≤35%): +${fmtDisplayMoney(extra)}!`, 'ach');
+          }
+        }
+
         state.portfolio += 1;
         state.stats.ordersDone += 1;
-        state.skill += ao.isEnterprise ? 40 : 6;
-        state.ego = Math.min(100, state.ego + 6);
+        const skillGain = ao.isEnterprise ? 35 : 5;
+        state.skill += skillGain;
+        state.ego = Math.min(100, state.ego + 5);
         recordClientOrder(ao.client, finalPay);
 
+        // Progress daily quests
+        advanceDailyProgress('orders', 1);
+        advanceDailyProgress('skill', skillGain);
+        if (cleanDelivery) advanceDailyProgress('clean', 1);
+
+        // Progress chain / special / eventTask / enterprise rewards
+        if (ao.sourceType === 'chain' && ao.chainId) {
+          state.chainProgress[ao.chainId] = (state.chainProgress[ao.chainId] || 0) + 1;
+        }
+        if (ao.oneTime) {
+          state.completedSpecialTasks[ao.id] = true;
+        }
+        if (ao.sourceType === 'eventTask' && ao.uid) {
+          state.eventTasks = state.eventTasks.filter((t) => t.uid !== ao.uid);
+        }
+        if (ao.rewardChill) {
+          addChillCharges(ao.rewardChill);
+          toast(`🥤 Награда: +${ao.rewardChill} активация Чилл-режима!`, 'ok');
+        }
+        if (ao.rewardVibeShop) {
+          addVibeShopUses(ao.rewardVibeShop);
+          toast(`🏪 Награда: +${ao.rewardVibeShop} попытки в Ларьке вайба!`, 'ok');
+        }
         if (ao.isEnterprise) {
           state.enterpriseDone[ao.id] = true;
           if (ao.id === 'ent1') {
@@ -2660,7 +3299,7 @@ window.VibeSim = window.VibeSim || {};
         break;
       }
 
-      // --- AI ASSISTANT ACTIONS ---
+      // --- AI ASSISTANT ---
       case 'ai-boost-order': {
         const ao = state.activeOrder;
         if (!ao || ao.progress >= ao.steps || state.energy < 15) return;
@@ -2681,25 +3320,25 @@ window.VibeSim = window.VibeSim || {};
         break;
       }
 
-      case 'ai-practice': {
+      case 'ai-practice':
         if (state.energy < 12) return;
         AudioSFX.type();
         state.energy -= 12;
         state.skill += 2;
+        advanceDailyProgress('skill', 2);
         addXp(18);
         spawnFloatPop('+2 СКИЛЛ • +18 XP ✨', '#a855f7');
         refreshAllOpenWindows();
         break;
-      }
 
-      // --- SHOP & VIBE SHOP ---
+      // --- SHOP & VIBE SHOP (STRICT LIMITS!) ---
       case 'buy-upgrade': {
         const u = DATA.SHOP_UPGRADES.find((x) => x.id === el.dataset.id);
         if (!u || state.upgrades[u.id] || state.usd < u.cost) return;
         AudioSFX.cash();
         state.usd -= u.cost;
         state.upgrades[u.id] = true;
-        addXp(45);
+        addXp(55);
         if (u.id === 'chair') {
           state.maxEnergy += 15;
           state.energy = state.maxEnergy;
@@ -2716,43 +3355,46 @@ window.VibeSim = window.VibeSim || {};
       }
 
       case 'drink-soda': {
-        if (!isAppUnlocked('vibe_shop')) return;
+        if (!isAppUnlocked('vibe_shop') || state.vibeShopUses <= 0) return;
         const cost = (state.team.snack_director || 0) > 0 ? 0 : 3;
         if (state.usd < cost) return;
         AudioSFX.soda();
         state.usd -= cost;
+        state.vibeShopUses -= 1;
+        if (state.vibeShopRegenTimer <= 0) state.vibeShopRegenTimer = LIMITS.vibeShopRestockSec;
         state.stats.sodas += 1;
         state.energy = Math.min(state.maxEnergy, state.energy + 35);
         state.panic = Math.max(0, state.panic - 20);
-        spawnFloatPop('🥤 ПШШШ! +35 Энергия', '#38bdf8');
+        spawnFloatPop(`🥤 ПШШШ! (${state.vibeShopUses}/${LIMITS.getVibeShopMax(state.level)})`, '#38bdf8');
         refreshAllOpenWindows();
         break;
       }
 
       case 'eat-kiriki': {
-        if (!isAppUnlocked('vibe_shop')) return;
+        if (!isAppUnlocked('vibe_shop') || state.vibeShopUses <= 0) return;
         const cost = (state.team.snack_director || 0) > 0 ? 0 : 2;
         if (state.usd < cost) return;
         AudioSFX.crunch();
         state.usd -= cost;
+        state.vibeShopUses -= 1;
+        if (state.vibeShopRegenTimer <= 0) state.vibeShopRegenTimer = LIMITS.vibeShopRestockSec;
         state.stats.kirikis += 1;
         state.kirikiBuffSec = 15;
-        spawnFloatPop('🥖 ХРУСТ! ДОХОД x2 (15с)', '#fbbf24');
+        spawnFloatPop(`🥖 ХРУСТ x2! (${state.vibeShopUses}/${LIMITS.getVibeShopMax(state.level)})`, '#fbbf24');
         refreshAllOpenWindows();
         break;
       }
 
       // --- CHAPTER 7: PROXY, FAT SUB, BAN, APPEAL, MOM 2 ---
-      case 'goto-ch7': {
-        if (state.usd < 100) return;
+      case 'goto-ch7':
+        if (!isCh6ReadyForCh7()) return;
         AudioSFX.levelUp();
         state.chapter = 7;
         state.flags.ch7Sub = 'setup';
-        addXp(150);
+        addXp(180);
         refreshAllOpenWindows();
         openApp('browser');
         break;
-      }
 
       case 'buy-ch7-item': {
         const item = el.dataset.item;
@@ -2830,19 +3472,18 @@ window.VibeSim = window.VibeSim || {};
         break;
       }
 
-      case 'goto-ch8': {
+      case 'goto-ch8':
         AudioSFX.levelUp();
         state.chapter = 8;
         state.panic = 0;
-        addXp(260);
+        addXp(280);
         unlockAchievement('ach_chill');
         checkAppUnlocks(false);
         refreshAllOpenWindows();
         openApp('ai_agents');
         break;
-      }
 
-      // --- CHAPTER 8: AI AGENTS, TEAM & CHILL ---
+      // --- CHAPTER 8: AI AGENTS, TEAM & STRICTLY LIMITED CHILL MODE ---
       case 'buy-agent': {
         const def = DATA.AI_AGENTS.find((a) => a.id === el.dataset.id);
         if (!def) return;
@@ -2851,7 +3492,7 @@ window.VibeSim = window.VibeSim || {};
         AudioSFX.cash();
         state.usd -= cost;
         state.agents[def.id] = (state.agents[def.id] || 0) + 1;
-        addXp(45);
+        addXp(55);
         spawnFloatPop(`+${def.icon} ${def.name}`, '#38bdf8');
         if (def.id === 'qa_agent') {
           toast('🐛 QA-Fixer Agent активен: случайные баги в заказах отключены!', 'ok');
@@ -2868,43 +3509,29 @@ window.VibeSim = window.VibeSim || {};
         AudioSFX.levelUp();
         state.usd -= cost;
         state.team[def.id] = (state.team[def.id] || 0) + 1;
-        addXp(75);
+        addXp(85);
         spawnFloatPop(`+${def.icon} КОМАНДА!`, '#fbbf24');
         refreshAllOpenWindows();
         break;
       }
 
       case 'chill-soda-kiriki': {
+        // Strict anti-infinite guard!
+        if (state.chillCharges <= 0 || state.chillBuffSec > 0) return;
         AudioSFX.soda();
         setTimeout(() => AudioSFX.crunch(), 180);
+        state.chillCharges -= 1;
         state.stats.sodas += 1;
         state.stats.kirikis += 1;
         state.energy = state.maxEnergy;
         state.panic = 0;
         state.chillBuffSec = 12;
-        const instantBonus = Math.max(30, Math.round(getIncomePerSec() * 2.5));
+        const instantBonus = Math.max(40, Math.round(getIncomePerSec() * 1.6));
         addMoneyUsd(instantBonus, false);
-        spawnFloatPop(`🥤 ПШШШ + ХРУСТ! +${fmtUsd(instantBonus)} (x3!)`, '#fbbf24');
-        refreshAllOpenWindows();
-        break;
-      }
-
-      case 'resolve-event': {
-        const ev = DATA.RANDOM_EVENTS.find((e) => e.id === el.dataset.ev);
-        const opt = ev && ev.options[Number(el.dataset.idx)];
-        if (!opt) {
-          clearOverlay();
-          return;
-        }
-        if (opt.cost > state.usd) return;
-        state.usd -= opt.cost;
-        const scale = Math.max(1, Math.round(getIncomePerSec() / 300));
-        const finalReward = opt.reward * Math.min(12, scale);
-        addMoneyUsd(finalReward);
-        if (opt.buff) state.chillBuffSec = Math.max(state.chillBuffSec, 20);
-        AudioSFX.cash();
-        toast(opt.msg.replace(/\+\$[\d,]+/, `+${fmtUsd(finalReward)}`), 'ok');
-        clearOverlay();
+        spawnFloatPop(
+          `🥤 ЧИЛЛ x3! +${fmtUsd(instantBonus)} (${state.chillCharges}/${LIMITS.getChillMax(state.level)})`,
+          '#fbbf24'
+        );
         refreshAllOpenWindows();
         break;
       }
@@ -2921,9 +3548,10 @@ window.VibeSim = window.VibeSim || {};
       const dt = 0.1;
 
       if (state.energy < state.maxEnergy) {
-        state.energy = Math.min(state.maxEnergy, state.energy + 2.5 * dt);
+        state.energy = Math.min(state.maxEnergy, state.energy + 2.2 * dt);
       }
 
+      // Buff countdowns
       const hadKiriki = state.kirikiBuffSec > 0;
       const hadChill = state.chillBuffSec > 0;
       if (state.kirikiBuffSec > 0) state.kirikiBuffSec = Math.max(0, state.kirikiBuffSec - dt);
@@ -2932,16 +3560,59 @@ window.VibeSim = window.VibeSim || {};
         refreshAllOpenWindows();
       }
 
+      // Temporary glitch countdown
+      if (state.activeGlitch) {
+        state.activeGlitch.remainingSec -= dt;
+        if (state.activeGlitch.remainingSec <= 0) {
+          state.activeGlitch = null;
+          refreshAllOpenWindows();
+        }
+      }
+
+      // Vibe Shop automatic slow restock timer (when below level cap)
+      const maxVibe = LIMITS.getVibeShopMax(state.level);
+      if (state.vibeShopUses < maxVibe) {
+        if (state.vibeShopRegenTimer <= 0) state.vibeShopRegenTimer = LIMITS.vibeShopRestockSec;
+        state.vibeShopRegenTimer -= dt;
+        if (state.vibeShopRegenTimer <= 0) {
+          state.vibeShopUses = Math.min(maxVibe, state.vibeShopUses + 1);
+          state.vibeShopRegenTimer = state.vibeShopUses < maxVibe ? LIMITS.vibeShopRestockSec : 0;
+          if (isAppUnlocked('vibe_shop')) {
+            toast(`🏪 Ларёк вайба: пополнена +1 попытка (${state.vibeShopUses}/${maxVibe})`, 'ok');
+            refreshWindowContent('vibe_shop');
+          }
+        }
+      }
+
+      // Periodic Daily Tasks rotation timer
+      state.dailyResetTimer -= dt;
+      if (state.dailyResetTimer <= 0) {
+        state.dailyResetTimer = LIMITS.dailyCycleSec;
+        state.dailyTasks = generateDailyTasks();
+        toast('📅 Обновлены периодические задания в «Заказах»!', 'app');
+        refreshWindowContent('orders');
+      }
+
+      // Random Events scheduler (runs throughout the game from Ch 1+ or Lv 1+, strictly 1 at a time!)
+      if (state.activeRandomEvent) {
+        if (state.activeRandomEvent.remainingSec > 0) {
+          state.activeRandomEvent.remainingSec -= dt;
+          if (state.activeRandomEvent.remainingSec <= 0) {
+            timeoutActiveRandomEvent();
+          }
+        }
+      } else if (state.chapter >= 1 || state.stats.ordersDone >= 1) {
+        state.nextEventTimer -= dt;
+        if (state.nextEventTimer <= 0) {
+          state.nextEventTimer = nextRandomEventDelay();
+          triggerRandomEvent();
+        }
+      }
+
+      // Passive income from AI Agents & Team (Chapter 8+)
       const inc = getIncomePerSec();
       if (inc > 0) {
         addMoneyUsd(inc * dt, false);
-
-        state.nextEventTimer -= dt;
-        if (state.nextEventTimer <= 0) {
-          state.nextEventTimer = 36 + Math.random() * 20;
-          const ev = DATA.RANDOM_EVENTS[Math.floor(Math.random() * DATA.RANDOM_EVENTS.length)];
-          showRandomEventModal(ev);
-        }
       }
 
       updateTaskbarStatus();
@@ -2953,7 +3624,6 @@ window.VibeSim = window.VibeSim || {};
   function bindEvents() {
     document.addEventListener('pointerdown', (e) => {
       lastClickPos = { x: e.clientX, y: e.clientY };
-      // Close Start Menu when clicking outside
       if (!e.target.closest('#start-menu') && !e.target.closest('#btn-start-menu')) {
         closeStartMenu();
       }
@@ -2966,14 +3636,10 @@ window.VibeSim = window.VibeSim || {};
       }
     });
 
-    // Main Menu buttons
     document.getElementById('btn-menu-start').addEventListener('click', () => {
       AudioSFX.click();
-      if (hasSavedGame()) {
-        showConfirmNewGameModal();
-      } else {
-        startNewGameConfirmed();
-      }
+      if (hasSavedGame()) showConfirmNewGameModal();
+      else startNewGameConfirmed();
     });
 
     document.getElementById('btn-menu-continue').addEventListener('click', () => {
@@ -2986,7 +3652,6 @@ window.VibeSim = window.VibeSim || {};
     document.getElementById('btn-menu-settings').addEventListener('click', showSettingsModal);
     document.getElementById('btn-menu-exit').addEventListener('click', showExitModal);
 
-    // Intro Cutscene buttons
     document.getElementById('btn-intro-next').addEventListener('click', () => {
       AudioSFX.click();
       if (introIndex < DATA.INTRO_SLIDES.length - 1) {
@@ -2999,14 +3664,12 @@ window.VibeSim = window.VibeSim || {};
 
     document.getElementById('btn-intro-skip').addEventListener('click', completeIntro);
 
-    // Desktop Quest Widget click -> open relevant app
     document.getElementById('desktop-quest-widget').addEventListener('click', () => {
       const target = getActiveStoryAppId();
       if (isAppUnlocked(target)) openApp(target);
       else openApp('my_pc');
     });
 
-    // Taskbar & Start Menu buttons
     document.getElementById('btn-start-menu').addEventListener('click', toggleStartMenu);
     document.getElementById('tb-status-widget').addEventListener('click', () => openApp('my_pc'));
     document.getElementById('btn-tb-achievements').addEventListener('click', showAchievementsModal);
