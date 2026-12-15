@@ -5,11 +5,32 @@ window.VibeSim = window.VibeSim || {};
 
 (function () {
   const SAVE_KEY = 'vibecoder_sim_save_v1';
+  const ENDINGS_KEY = 'vibecoder_endings_v1';
   const DATA = window.VibeSim.DATA;
   const LIMITS = DATA.LIMIT_CONFIG;
   const AudioSFX = window.VibeSim.Audio;
   const Chapters = window.VibeSim.Chapters;
+  const MomStory = window.VibeSim.MomStory;
   const esc = Chapters.esc;
+
+  function getUnlockedEndings() {
+    try {
+      const raw = localStorage.getItem(ENDINGS_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function recordUnlockedEnding(endingId) {
+    try {
+      const map = getUnlockedEndings();
+      map[endingId] = true;
+      localStorage.setItem(ENDINGS_KEY, JSON.stringify(map));
+    } catch {
+      // ignore
+    }
+  }
 
   // ==================== DAILY TASKS GENERATOR ====================
   function generateDailyTasks() {
@@ -57,7 +78,14 @@ window.VibeSim = window.VibeSim || {};
         browser: true,
         files: true,
         orders: true,
+        mom_chat: true,
       },
+      momRelation: 18,
+      momDialogsDone: {},
+      storyMemory: {},
+      activeMomDialogId: null,
+      lastMomReply: '',
+      momMealCooldownSec: 0,
       flags: {
         tiktokProgress: 0,
       },
@@ -136,10 +164,16 @@ window.VibeSim = window.VibeSim || {};
         eventTasks: Array.isArray(parsed.eventTasks) ? parsed.eventTasks : [],
         recentEventIds: Array.isArray(parsed.recentEventIds) ? parsed.recentEventIds.slice(-6) : [],
         consequences: { ...(parsed.consequences || {}) },
+        momDialogsDone: { ...(parsed.momDialogsDone || {}) },
+        storyMemory: { ...(parsed.storyMemory || {}) },
         clientHistory: { ...(parsed.clientHistory || {}) },
         achievements: { ...(parsed.achievements || {}) },
         stats: { ...base.stats, ...(parsed.stats || {}) },
       };
+
+      if (typeof parsed.momRelation !== 'number') merged.momRelation = 18;
+      else merged.momRelation = Math.max(-100, Math.min(100, parsed.momRelation));
+      if (typeof parsed.momMealCooldownSec !== 'number') merged.momMealCooldownSec = 0;
 
       if (merged.chapter > 0 || merged.stats.ordersDone > 0) {
         merged.introSeen = true;
@@ -213,9 +247,23 @@ window.VibeSim = window.VibeSim || {};
     if (state.vibeShopUses >= max) state.vibeShopRegenTimer = 0;
   }
 
+  function changeMomRelation(delta) {
+    if (!delta) return;
+    const prevTier = MomStory.getRelationTier(state.momRelation);
+    state.momRelation = Math.max(-100, Math.min(100, state.momRelation + delta));
+    const nextTier = MomStory.getRelationTier(state.momRelation);
+    if (prevTier.id !== nextTier.id) {
+      toast(`${nextTier.icon} Отношения с мамой: ${nextTier.label}`, delta > 0 ? 'ok' : 'warn');
+    }
+    if (MomStory.isCollapseTriggered(state)) {
+      triggerEnding('end_total_collapse');
+    }
+  }
+
   function addXp(amount) {
     if (!amount || amount <= 0) return;
-    const mult = state.activeGlitch && state.activeGlitch.id === 'ai_overload' ? 1.5 : 1;
+    let mult = state.activeGlitch && state.activeGlitch.id === 'ai_overload' ? 1.5 : 1;
+    if (MomStory.getRelationTier(state.momRelation).id === 'good') mult *= 1.15;
     state.xp += Math.round(amount * mult);
     let leveledUp = false;
     while (state.xp >= xpForNextLevel(state.level)) {
@@ -449,14 +497,19 @@ window.VibeSim = window.VibeSim || {};
     const eligible = DATA.RANDOM_EVENTS.filter((ev) => {
       if (ev.minLevel && state.level < ev.minLevel) return false;
       if (ev.reqConsequence && !state.consequences[ev.reqConsequence]) return false;
+      if (ev.reqLowMomRel && state.momRelation > -15) return false;
+      if (ev.reqGoodMomRel && state.momRelation < 45) return false;
       if (state.recentEventIds.includes(ev.id)) return false;
       return true;
     });
 
     if (eligible.length === 0) {
-      // Fallback if recentEventIds filtered everything on Level 1
       const fallback = DATA.RANDOM_EVENTS.filter(
-        (ev) => (!ev.minLevel || state.level >= ev.minLevel) && (!ev.reqConsequence || state.consequences[ev.reqConsequence])
+        (ev) =>
+          (!ev.minLevel || state.level >= ev.minLevel) &&
+          (!ev.reqConsequence || state.consequences[ev.reqConsequence]) &&
+          (!ev.reqLowMomRel || state.momRelation <= -15) &&
+          (!ev.reqGoodMomRel || state.momRelation >= 45)
       );
       if (fallback.length === 0) return null;
       return fallback[Math.floor(Math.random() * fallback.length)];
@@ -606,8 +659,18 @@ window.VibeSim = window.VibeSim || {};
     if (eff.chillCharge) addChillCharges(eff.chillCharge);
     if (eff.vibeShopCharge) addVibeShopUses(eff.vibeShopCharge);
 
-    if (eff.setConsequence) state.consequences[eff.setConsequence] = true;
+    if (eff.setConsequence) {
+      state.consequences[eff.setConsequence] = true;
+      if (eff.setConsequence === 'helped_newbie') state.storyMemory.helpedNewbieEver = true;
+      if (eff.setConsequence === 'gray_deal') {
+        state.storyMemory.riskyDealsCount = (state.storyMemory.riskyDealsCount || 0) + 1;
+      }
+    }
     if (eff.clearConsequence) delete state.consequences[eff.clearConsequence];
+    if (eff.risky) {
+      state.storyMemory.riskyDealsCount = (state.storyMemory.riskyDealsCount || 0) + eff.risky;
+    }
+    if (eff.momRel) changeMomRelation(eff.momRel);
 
     if (eff.glitch) {
       const glitchNames = {
@@ -677,16 +740,21 @@ window.VibeSim = window.VibeSim || {};
   function toast(text, type = 'ok') {
     const container = document.getElementById('toast-container');
     if (!container) return;
+    // Keep at most 2 simultaneous toasts so mobile UI is never covered
+    while (container.children.length >= 2) {
+      container.firstElementChild.remove();
+    }
     const div = document.createElement('div');
     div.className = `toast ${type}`;
     div.textContent = text;
     container.appendChild(div);
+    const dur = isMobileViewport() ? 2900 : 3800;
     setTimeout(() => {
       div.style.opacity = '0';
       div.style.transform = 'translateX(24px)';
-      div.style.transition = 'all 0.25s';
-      setTimeout(() => div.remove(), 260);
-    }, 3900);
+      div.style.transition = 'all 0.22s';
+      setTimeout(() => div.remove(), 240);
+    }, dur);
   }
 
   function spawnFloatPop(text, color = '#00f59b', x = null, y = null) {
@@ -956,19 +1024,15 @@ window.VibeSim = window.VibeSim || {};
   function showExitModal() {
     AudioSFX.click();
     saveState();
-    try {
-      window.close();
-    } catch {
-      // ignore
-    }
     const root = document.getElementById('overlay-root');
+    if (!root) return;
     root.innerHTML = `
       <div class="overlay-backdrop">
         <div class="modal-card" style="max-width:420px; text-align:center;">
           <div style="font-size:44px;">⏻</div>
           <h2 style="margin-top:8px;">До скорой встречи!</h2>
           <p style="margin:10px 0 18px; font-size:13.5px; color:#9aa8c7; line-height:1.5;">
-            Весь прогресс автоматически сохранён. Вы можете безопасно закрыть эту вкладку браузера.
+            Весь прогресс, отношения и открытые концовки сохранены в браузере. Теперь эту вкладку можно спокойно закрыть.
           </p>
           <button class="btn btn-cyan btn-block" data-action="close-overlay">Вернуться в главное меню</button>
         </div>
@@ -1094,14 +1158,48 @@ window.VibeSim = window.VibeSim || {};
     AudioSFX.click();
     closeStartMenu();
     const unlockedCount = Object.keys(state.achievements).length;
+    const unlockedEndings = getUnlockedEndings();
+    const allEndings = Object.values(MomStory.ENDINGS);
+    const unlockedEndingsCount = allEndings.filter((e) => unlockedEndings[e.id]).length;
+
     const root = document.getElementById('overlay-root');
     root.innerHTML = `
       <div class="overlay-backdrop">
         <div class="modal-card" style="max-width:680px;">
-          <div style="display:flex; justify-content:space-between; align-items:center;">
-            <h2>🏆 Достижения (${unlockedCount}/${DATA.ACHIEVEMENTS.length})</h2>
-            <button class="btn btn-ghost" style="padding:6px 11px;" data-action="close-overlay">✕ Закрыть</button>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <h2>🏆 Достижения и Концовки</h2>
+            <button class="btn btn-ghost" style="padding:6px 11px;" data-action="close-overlay">✕</button>
           </div>
+
+          <h3 style="font-size:12.5px; color:#fbbf24; margin-top:12px; letter-spacing:0.6px;">
+            🎬 ОТКРЫТЫЕ КОНЦОВКИ (${unlockedEndingsCount}/${allEndings.length})
+          </h3>
+          <div class="ach-grid" style="margin-top:8px; margin-bottom:14px;">
+            ${allEndings
+              .map((e) => {
+                const seen = !!unlockedEndings[e.id];
+                const isSecret = e.id === 'end_secret_legend';
+                return `
+                  <button class="ach-item ${seen ? 'unlocked' : ''}" style="text-align:left; width:100%;"
+                    ${seen ? `data-action="view-ending" data-ending="${e.id}"` : 'disabled'}>
+                    <div style="font-size:26px;">${seen ? e.icon : '🔒'}</div>
+                    <div>
+                      <div style="font-size:12.5px; font-weight:800;">
+                        ${seen ? `#${e.number}: ${esc(e.title)}` : isSecret ? '#5: ??? (Скрытая концовка)' : `Концовка #${e.number} (не открыта)`}
+                      </div>
+                      <div style="font-size:11px; color:#94a3c4; margin-top:2px;">
+                        ${seen ? 'Нажми, чтобы перечитать финал' : 'Зависит от твоих решений и отношений с мамой'}
+                      </div>
+                    </div>
+                  </button>
+                `;
+              })
+              .join('')}
+          </div>
+
+          <h3 style="font-size:12.5px; color:#38bdf8; letter-spacing:0.6px;">
+            🏅 ДОСТИЖЕНИЯ (${unlockedCount}/${DATA.ACHIEVEMENTS.length})
+          </h3>
           <div class="ach-grid">
             ${DATA.ACHIEVEMENTS.map((a) => {
               const ok = !!state.achievements[a.id];
@@ -1121,46 +1219,85 @@ window.VibeSim = window.VibeSim || {};
     `;
   }
 
-  function showVictoryModal() {
-    AudioSFX.win();
-    launchConfetti(220);
+  function triggerEnding(endingId) {
+    const end = MomStory.ENDINGS[endingId];
+    if (!end) return;
+    recordUnlockedEnding(endingId);
+    state.lastEndingId = endingId;
+    if (endingId === 'end_stay_same') state.storyMemory.staySameEndingTriggered = true;
+    if (endingId === 'end_total_collapse') state.storyMemory.collapseEndingSeen = true;
+    saveState();
+    showEndingModal(endingId, false);
+  }
+
+  function showEndingModal(endingId, previewOnly = false) {
+    const end = MomStory.ENDINGS[endingId] || MomStory.ENDINGS.end_positive_growth;
+    if (end.isCollapse) {
+      AudioSFX.ban();
+      shakeScreen();
+    } else {
+      AudioSFX.win();
+      if (!isMobileViewport()) launchConfetti(160);
+    }
+
+    const tier = MomStory.getRelationTier(state.momRelation);
+    const unlockedCount = Object.keys(getUnlockedEndings()).length;
+    const modalCls = end.isCollapse ? 'danger-modal' : 'gold-modal';
     const root = document.getElementById('overlay-root');
+    if (!root) return;
+
     root.innerHTML = `
       <div class="overlay-backdrop">
-        <div class="modal-card gold-modal" style="text-align:center;">
-          <div style="font-size:56px;">👑💸🤖</div>
-          <div style="font-size:12px; font-weight:900; color:#fbbf24; letter-spacing:1.4px; margin-top:6px;">
-            СЕРТИФИКАТ ЦИФРОВОЙ ИМПЕРИИ
+        <div class="modal-card ${modalCls}" style="text-align:center;">
+          <div style="font-size:52px;">${end.icon}</div>
+          <div style="font-size:11.5px; font-weight:900; color:${end.accent}; letter-spacing:1.2px; margin-top:6px;">
+            ${esc(end.badge)} • ОТКРЫТО ${unlockedCount}/5
           </div>
-          <h1 style="font-size:27px; margin:8px 0; color:#fff;">ВАЙБКОДЕРСКИЙ МИЛЛИОНЕР!</h1>
-          <p style="font-size:14px; color:#e2e8f0; line-height:1.55; margin-bottom:14px;">
-            Ты начал с нуля — со старого ПК и треснутого <strong>Xiaomi за 15 000 ₽</strong> — и построил собственную
-            <strong>цифровую империю с командой и армией ИИ-агентов</strong>!
+          <h1 style="font-size:24px; margin:8px 0; color:#fff;">${esc(end.title)}</h1>
+          <p style="font-size:13.5px; color:#e2e8f0; line-height:1.55; margin-bottom:14px; text-align:left;">
+            ${esc(end.summary)}
           </p>
+
+          <div class="story-box ${end.isCollapse ? 'danger' : ''}" style="text-align:left; font-size:12.5px; margin-bottom:14px;">
+            <strong style="color:${end.accent};">Последствия твоих решений:</strong>
+            <ul style="margin:6px 0 0 18px; line-height:1.55;">
+              ${end.consequences.map((c) => `<li>${esc(c)}</li>`).join('')}
+            </ul>
+          </div>
 
           <div class="lifestats-grid" style="margin-bottom:16px; text-align:left;">
             <div class="lifestat-box"><span>💰 Капитал</span><strong>${fmtUsd(state.usd)}</strong></div>
             <div class="lifestat-box"><span>⭐ Уровень</span><strong>Ур. ${state.level}</strong></div>
-            <div class="lifestat-box"><span>🤖 ИИ-Агентов</span><strong>${getTotalAgents()}</strong></div>
-            <div class="lifestat-box"><span>👥 Команда</span><strong>${getTotalTeam()}</strong></div>
-            <div class="lifestat-box"><span>🥤 Выпито газявы</span><strong>${state.stats.sodas}</strong></div>
-            <div class="lifestat-box"><span>🥖 Съедено кириков</span><strong>${state.stats.kirikis}</strong></div>
-            <div class="lifestat-box"><span>⚡ Событий пройдено</span><strong>${state.stats.eventsResolved || 0}</strong></div>
-            <div class="lifestat-box"><span>👩 Взято у мамки</span><strong>${state.stats.momTotalRub.toLocaleString('ru-RU')} ₽</strong></div>
-            <div class="lifestat-box"><span>🏡 Особняк мамке</span><strong>${state.upgrades.mom_mansion ? 'КУПЛЕН! ✅' : 'В магазине'}</strong></div>
+            <div class="lifestat-box"><span>👩 Мама</span><strong>${tier.icon} ${state.momRelation > 0 ? '+' : ''}${state.momRelation}</strong></div>
+            <div class="lifestat-box"><span>💼 Заказов</span><strong>${state.stats.ordersDone}</strong></div>
+            <div class="lifestat-box"><span>🤖 Агентов</span><strong>${getTotalAgents()}</strong></div>
+            <div class="lifestat-box"><span>🏡 Особняк</span><strong>${state.upgrades.mom_mansion ? 'Куплен ✅' : 'Нет'}</strong></div>
           </div>
 
           <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button class="btn btn-gold btn-lg" style="flex:1" data-action="close-overlay">
-              🚀 Продолжить (Бесконечный режим)
-            </button>
-            <button class="btn btn-ghost btn-lg" data-action="confirm-reset-prompt">
-              🔄 Начать заново
-            </button>
+            ${end.isCollapse && !previewOnly
+              ? `<button class="btn btn-danger btn-lg" style="flex:1" data-action="start-collapse-recovery">
+                   🌱 Начать сюжетную «Новую жизнь с нуля»
+                 </button>
+                 <button class="btn btn-ghost btn-lg" data-action="close-overlay">
+                   Продолжить как есть
+                 </button>`
+              : `<button class="btn btn-gold btn-lg" style="flex:1" data-action="close-overlay">
+                   ${previewOnly ? 'Закрыть' : '🚀 Продолжить игру'}
+                 </button>
+                 <button class="btn btn-ghost btn-lg" data-action="confirm-reset-prompt">
+                   🔄 Пройти с другими выборами
+                 </button>`
+            }
           </div>
         </div>
       </div>
     `;
+  }
+
+  function showVictoryModal() {
+    const id = state.lastEndingId || MomStory.resolveMillionaireEndingId(state);
+    showEndingModal(id, true);
   }
 
   // ==================== WINDOWS 11 DESKTOP & WINDOW MANAGER ====================
@@ -1177,16 +1314,20 @@ window.VibeSim = window.VibeSim || {};
     const unlocked = getUnlockedAppsList();
     const hasDailyReady = state.dailyTasks.some((d) => !d.claimed && d.progress >= d.target);
     const hasEventTask = state.eventTasks.length > 0;
+    const momAlerts = MomStory.getAvailableDialogs(state).length + MomStory.getAvailableStoryQuests(state).length;
 
     container.innerHTML = unlocked
       .map((app) => {
         const isNew = !!newlyUnlockedMap[app.id];
         const isStoryTarget = app.id === activeAppId && !state.millionaire;
         const ordersPing = app.id === 'orders' && (hasDailyReady || hasEventTask);
+        const momPing = app.id === 'mom_chat' && momAlerts > 0;
         const badgeHtml = isNew
           ? `<span class="desktop-icon-badge new-tag">NEW</span>`
           : isStoryTarget || ordersPing
           ? `<span class="desktop-icon-badge">!</span>`
+          : momPing
+          ? `<span class="desktop-icon-badge">${momAlerts}</span>`
           : '';
         return `
           <button class="desktop-icon ${isNew ? 'newly-unlocked' : ''}" data-action="open-app" data-app="${app.id}" title="${esc(app.desc)}">
@@ -1230,8 +1371,8 @@ window.VibeSim = window.VibeSim || {};
     const container = document.getElementById('tb-apps');
     if (!container) return;
 
-    const pinnedIds = ['my_pc', 'browser', 'orders'];
-    const showIds = [...pinnedIds];
+    // On mobile, show ONLY currently open apps in taskbar so icons never crowd or clip behind tray
+    const showIds = isMobileViewport() ? [] : ['my_pc', 'browser', 'orders', 'mom_chat'];
     openWindows.forEach((w) => {
       if (!showIds.includes(w.id)) showIds.push(w.id);
     });
@@ -1354,6 +1495,8 @@ window.VibeSim = window.VibeSim || {};
   function focusWindow(appId) {
     const winObj = openWindows.find((w) => w.id === appId);
     if (!winObj) return;
+    // Avoid redundant DOM mutations during pointerdown (prevents swallowed touch clicks on mobile!)
+    if (focusedAppId === appId && !winObj.minimized) return;
     topZ += 1;
     winObj.zIndex = topZ;
     focusedAppId = appId;
@@ -1362,7 +1505,10 @@ window.VibeSim = window.VibeSim || {};
     });
     const el = document.getElementById(`win-${appId}`);
     if (el) el.style.zIndex = String(winObj.zIndex);
-    renderTaskbarApps();
+    // Update taskbar active indicator IN-PLACE without rebuilding innerHTML
+    document.querySelectorAll('#tb-apps .tb-app-btn').forEach((btn) => {
+      btn.classList.toggle('focused', btn.dataset.app === appId);
+    });
   }
 
   function minimizeWindow(appId) {
@@ -1430,7 +1576,10 @@ window.VibeSim = window.VibeSim || {};
   }
 
   function initWindowDragging() {
-    window.addEventListener('resize', clampOpenWindowsToViewport);
+    window.addEventListener('resize', () => {
+      clampOpenWindowsToViewport();
+      renderTaskbarApps();
+    });
 
     document.addEventListener('pointerdown', (e) => {
       const winEl = e.target.closest('.os-window');
@@ -1497,6 +1646,7 @@ window.VibeSim = window.VibeSim || {};
       case 'browser': return renderBrowserApp();
       case 'files': return renderFilesApp();
       case 'orders': return renderOrdersApp();
+      case 'mom_chat': return MomStory.renderMomApp(api);
       case 'ai_assistant': return renderAiAssistantApp();
       case 'telegram': return renderTelegramApp();
       case 'shop': return renderShopApp();
@@ -2706,7 +2856,7 @@ window.VibeSim = window.VibeSim || {};
       state.panic = 0;
       unlockAchievement('ach_millionaire');
       refreshAllOpenWindows();
-      showVictoryModal();
+      triggerEnding(MomStory.resolveMillionaireEndingId(state));
     }
   }
 
@@ -2761,6 +2911,117 @@ window.VibeSim = window.VibeSim || {};
         break;
 
       case 'show-victory': showVictoryModal(); break;
+      case 'view-ending': showEndingModal(el.dataset.ending, true); break;
+      case 'trigger-ending': triggerEnding(el.dataset.ending); break;
+
+      case 'start-collapse-recovery': {
+        AudioSFX.click();
+        clearOverlay();
+        // In-story dramatic reset of wealth/agents/team without deleting user save, achievements, or endings!
+        state.usd = 2;
+        state.agents = {};
+        state.team = {};
+        state.activeOrder = null;
+        state.panic = 30;
+        state.ego = 10;
+        state.storyMemory.collapseRecovered = true;
+        state.storyMemory.unlockedRedemptionChain = true;
+        state.momRelation = -45; // Moves to Conflict so Redemption chain is playable
+        toast('🌱 Начат этап восстановления жизни с нуля! Зайди в «👩 Мама», чтобы вернуть доверие.', 'warn');
+        refreshAllOpenWindows();
+        openApp('mom_chat');
+        break;
+      }
+
+      // --- MOM STORYLINE & RELATIONSHIPS ---
+      case 'mom-open-dialog':
+        AudioSFX.click();
+        state.activeMomDialogId = el.dataset.dialog;
+        state.lastMomReply = '';
+        refreshWindowContent('mom_chat');
+        break;
+
+      case 'mom-close-dialog':
+        AudioSFX.click();
+        state.activeMomDialogId = null;
+        refreshWindowContent('mom_chat');
+        break;
+
+      case 'mom-dialog-choice': {
+        const dId = el.dataset.dialog;
+        const cIdx = Number(el.dataset.idx);
+        const dlg = MomStory.MOM_DIALOGS.find((d) => d.id === dId);
+        const ch = dlg && dlg.choices[cIdx];
+        if (!ch) return;
+        if (ch.costUsd && state.usd < ch.costUsd) return;
+        if (ch.costUsd) state.usd -= ch.costUsd;
+
+        state.momDialogsDone[dId] = true;
+        state.activeMomDialogId = null;
+        state.lastMomReply = ch.reply || '';
+
+        if (ch.memory) {
+          Object.entries(ch.memory).forEach(([k, v]) => {
+            if (v === '+1') state.storyMemory[k] = (state.storyMemory[k] || 0) + 1;
+            else if (v === '+2') state.storyMemory[k] = (state.storyMemory[k] || 0) + 2;
+            else state.storyMemory[k] = v;
+          });
+        }
+        if (ch.energy) state.energy = Math.max(0, Math.min(state.maxEnergy, state.energy + ch.energy));
+        if (ch.panic) state.panic = Math.max(0, Math.min(100, state.panic + ch.panic));
+        if (ch.ego) state.ego = Math.max(0, Math.min(100, state.ego + ch.ego));
+        if (ch.xp) addXp(ch.xp);
+
+        if (ch.rel) {
+          if (ch.rel > 0) {
+            AudioSFX.notify();
+            spawnFloatPop(`👩 +${ch.rel} Отношения`, '#00f59b');
+          } else {
+            AudioSFX.error();
+            spawnFloatPop(`👩 ${ch.rel} Отношения`, '#ff3b5c');
+          }
+          changeMomRelation(ch.rel);
+        } else {
+          AudioSFX.click();
+        }
+        refreshAllOpenWindows();
+        break;
+      }
+
+      case 'mom-story-quest': {
+        const qId = el.dataset.quest;
+        const idx = Number(el.dataset.idx);
+        const q = MomStory.STORY_QUESTS.find((x) => x.id === qId);
+        const ch = q && q.choices[idx];
+        if (!ch) return;
+        if (ch.costUsd && state.usd < ch.costUsd) return;
+        if (ch.reqEnergy && state.energy < ch.reqEnergy) return;
+        if (ch.customCheck && ch.customCheck(state)) return;
+
+        ch.apply(state, {
+          changeMomRelation,
+          addXp,
+          addMoneyUsd,
+          addChillCharges,
+          addVibeShopUses,
+          toast,
+        });
+        AudioSFX.levelUp();
+        refreshAllOpenWindows();
+        break;
+      }
+
+      case 'mom-home-meal': {
+        if (MomStory.getRelationTier(state.momRelation).id !== 'good' || (state.momMealCooldownSec || 0) > 0) return;
+        AudioSFX.soda();
+        state.momMealCooldownSec = 90;
+        state.energy = Math.min(state.maxEnergy, state.energy + 35);
+        state.panic = Math.max(0, state.panic - 20);
+        spawnFloatPop('🍲 ДОМАШНИЙ ОБЕД! +35 Энергия', '#00f59b');
+        toast('💚 Мама вкусно накормила тебя (+35 энергии, -20 стресса)!', 'ok');
+        refreshAllOpenWindows();
+        break;
+      }
       case 'start-new-confirmed': startNewGameConfirmed(); break;
       case 'confirm-reset-prompt': showConfirmNewGameModal(); break;
 
@@ -2957,10 +3218,13 @@ window.VibeSim = window.VibeSim || {};
         if (choice.delta > 0) {
           AudioSFX.notify();
           spawnFloatPop(`+${choice.delta}% Убеждение`, '#00f59b');
+          changeMomRelation(4);
           state.flags.mom1Round = round + 1;
         } else {
           AudioSFX.error();
           spawnFloatPop(`${choice.delta}% Мама злится!`, '#ff3b5c');
+          state.storyMemory.rudeToMom = (state.storyMemory.rudeToMom || 0) + 1;
+          changeMomRelation(-10);
         }
         if (state.flags.mom1Round >= dialog.length || state.flags.mom1Meter >= 100) {
           state.flags.ch4Sub = 'buy_plus';
@@ -3226,6 +3490,7 @@ window.VibeSim = window.VibeSim || {};
           finalPay = Math.round(ao.pay * 0.65);
           AudioSFX.error();
           state.panic = Math.min(100, state.panic + 15);
+          state.storyMemory.dirtyDeliveries = (state.storyMemory.dirtyDeliveries || 0) + 1;
           toast(`😬 Сдано с багом! Оплата урезана до ${fmtDisplayMoney(finalPay)}.`, 'warn');
         } else if (bug.resolved) {
           finalPay = Math.round(ao.pay * 1.2);
@@ -3346,8 +3611,10 @@ window.VibeSim = window.VibeSim || {};
         }
         if (u.id === 'mom_mansion') {
           unlockAchievement('ach_mom_house');
-          launchConfetti(110);
-          toast('🏡 Мама счастлива! Особняк и теплица куплены!', 'ach');
+          state.storyMemory.helpedFamily = true;
+          changeMomRelation(30);
+          if (!isMobileViewport()) launchConfetti(110);
+          toast('🏡 Мама счастлива! Особняк и теплица куплены (+30 отношений)!', 'ach');
         } else {
           toast(`🛒 Куплено: ${u.name}`, 'ok');
         }
@@ -3548,8 +3815,17 @@ window.VibeSim = window.VibeSim || {};
       if (currentScreen !== 'desktop') return;
       const dt = 0.1;
 
+      // Mom relationship tier affects energy recovery speed!
+      const momTier = MomStory.getRelationTier(state.momRelation).id;
+      const regenRate = momTier === 'good' ? 2.6 : momTier === 'neutral' ? 2.2 : momTier === 'tense' ? 1.65 : 1.3;
       if (state.energy < state.maxEnergy) {
-        state.energy = Math.min(state.maxEnergy, state.energy + 2.2 * dt);
+        state.energy = Math.min(state.maxEnergy, state.energy + regenRate * dt);
+      }
+
+      if (state.momMealCooldownSec > 0) {
+        const hadMealCd = state.momMealCooldownSec > 0;
+        state.momMealCooldownSec = Math.max(0, state.momMealCooldownSec - dt);
+        if (hadMealCd && state.momMealCooldownSec === 0) refreshWindowContent('mom_chat');
       }
 
       // Buff countdowns
@@ -3625,7 +3901,8 @@ window.VibeSim = window.VibeSim || {};
   function bindEvents() {
     document.addEventListener('pointerdown', (e) => {
       lastClickPos = { x: e.clientX, y: e.clientY };
-      if (!e.target.closest('#start-menu') && !e.target.closest('#btn-start-menu')) {
+      const sm = document.getElementById('start-menu');
+      if (sm && !sm.classList.contains('hidden') && !e.target.closest('#start-menu') && !e.target.closest('#btn-start-menu')) {
         closeStartMenu();
       }
     });
